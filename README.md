@@ -23,7 +23,7 @@
 | 脚本 | 作用 |
 | :--- | :--- |
 | `trae_checkin.py` | 🎯 多账号每日签到，9074 自动换号，自动续期 + 推送 |
-| `trae_credit_monitor.py` | 📊 只读查询积分「已用 / 剩余」，绝不签到 |
+| `trae_credit_monitor.py` | 📊 只读查询积分「已用 / 剩余 / 最近过期」，绝不签到 |
 | `trae_sms_login.py` | 🌐 网页 OAuth 登录换 Token（真浏览器走官网，验证码/滑块无忧） |
 | `trae_get_token.py` | 🔑 从 Trae 客户端一键提取 refreshToken / 生成 TRAE_ACCOUNTS（免抓包） |
 
@@ -40,7 +40,8 @@
 - ⛓️ **链式续期** — 自动处理 `refreshToken` 轮换并回写，长期不失效
 - 🔁 **产品线回退** — 续期自动在 IDE（Trae CN）/ SOLO（TRAE SOLO CN）两套钥匙间回退，两类客户端提取的 token 都能续
 - 👥 **多账号** — 支持任意数量账号，环境变量即可配置
-- 📅 **当日跳过** — 已签成功的账号后续运行零请求，不重复消耗
+- 📅 **当日跳过** — 已签成功的账号不再重复签到（仍可只读查询积分到期，`TRAE_EXPIRY=0` 可关闭）
+- ⏳ **积分到期** — 按积分包统计最近一批将过期的积分数量和北京时间
 - 📱 **稳定设备号** — 优先用客户端真实设备号，拿不到才按账号生成固定 16 位
 - 📤 **微信推送** — 签到 / 积分结果推送到企业微信机器人
 - 🌐 **网页登录** — 真浏览器走官网 OAuth 拿 Token，验证码/滑块都在浏览器里完成
@@ -225,6 +226,7 @@ python trae_credit_monitor.py   # 查积分
 | `TRAE_CIRCUIT` | ➖ | 设 `1` 恢复旧熔断：一个账号 9074 就全体收工（默认关） |
 | `TRAE_ROTATE` | ➖ | 9074 后在真实设备号之间切换（不再生成假号），默认开；设 `0` 关闭 |
 | `TRAE_VERIFY_CLAIM` | ➖ | 领取后同设备号回查确认，默认开；设 `0` 关闭 |
+| `TRAE_EXPIRY` | ➖ | 签到后查询积分到期信息（最近过期时间/积分数），默认开；设 `0` 关闭以减少只读请求 |
 | `TRAE_DEVICE_BRAND` | ➖ | 设备品牌请求头（可选，默认不发，与桌面端 `device_model` 对应） |
 | `TRAE_DEVICE_KEY_PEM` | ✅ | **新版续期必需**：设备 ECDSA 私钥（`trae_get_token.py --export-keys` 导出） |
 | `TRAE_DEVICE_PUB_PEM` | ✅ | **新版续期必需**：设备 ECDSA 公钥（同上） |

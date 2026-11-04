@@ -3,7 +3,7 @@
 """
 Trae CreditMonitor · Trae 积分余额监控
 ────────────────────────────────────────────────────────────
-只读脚本：查询每个账号的积分「已用 / 剩余」，推送到企业微信机器人。
+只读脚本：查询每个账号的积分「已用 / 剩余 / 最近过期」，推送到企业微信机器人。
 账号来源优先读脚本同目录 !trae.json，存在即忽略环境变量账号配置。
 
 📦 环境变量
@@ -435,6 +435,73 @@ def get_token(idx, rt_env, did_env, cache, force_refresh=False, keys=None, at_en
 
 
 # ══════════════════ 积分接口 ══════════════════
+def _fmt_amount(v):
+    try:
+        return '{:,.2f}'.format(float(v))
+    except Exception:
+        return str(v)
+
+
+def pack_expiry(packs, now=None):
+    """按到期时间汇总「仍有剩余」的积分包，返回最近一批及后续两批。
+
+    Trae 的每个积分包（签到 100 分、月度登录 500 分等）都有独立的
+    expire_time；usage.credits_amount 是该包已用掉的分数。
+    """
+    now = now or time.time()
+    buckets = {}
+    for p in packs or []:
+        if not isinstance(p, dict):
+            continue
+        info = p.get('entitlement_base_info') or {}
+        try:
+            limit = float((info.get('quota') or {}).get('credits_limit') or 0)
+        except Exception:
+            continue
+        if limit <= 0:
+            continue
+        used = (p.get('usage') or {}).get('credits_amount') or 0
+        try:
+            remain = max(limit - float(used), 0.0)
+        except Exception:
+            remain = 0.0
+        exp = p.get('expire_time') or info.get('end_time') or 0
+        try:
+            exp = int(exp)
+        except Exception:
+            exp = 0
+        if remain <= 0.0001 or exp <= now:
+            continue
+        buckets[exp] = buckets.get(exp, 0.0) + remain
+    rows = sorted(buckets.items())
+    if not rows:
+        return None
+    return {'ts': rows[0][0], 'amount': round(rows[0][1], 2),
+            'next': [{'ts': t, 'amount': round(a, 2)} for t, a in rows[1:3]]}
+
+
+def fmt_expire(ts, amount=None):
+    """时间戳 → 北京时间 + 剩余天数。"""
+    try:
+        ts = int(ts)
+    except Exception:
+        return ''
+    left = ts - time.time()
+    if left <= 0:
+        return ''
+    dt = datetime.datetime.fromtimestamp(ts, datetime.timezone(datetime.timedelta(hours=8)))
+    if left >= 86400:
+        left_s = '%d 天后' % (left // 86400)
+    elif left >= 3600:
+        left_s = '%d 小时后' % (left // 3600)
+    else:
+        left_s = '不到 1 小时'
+    s = dt.strftime('%Y-%m-%d %H:%M')
+    if amount is not None:
+        s += '（%s 积分，%s）' % (_fmt_amount(amount), left_s)
+    return s
+
+
 def credits_summary(token, device_id, tries=3):
     for attempt in range(tries):
         status, text = _post(EP_ENTITLE, ug_headers(token, device_id), json.dumps({'require_usage': True, 'full_data': True}))
@@ -446,7 +513,8 @@ def credits_summary(token, device_id, tries=3):
             total = s.get('total_amount')
             used = s.get('consumed_amount')
             remain = round(total - used, 2) if (total is not None and used is not None) else None
-            return {'total': total, 'used': used, 'remain': remain, 'code': b.get('code', -1)}
+            return {'total': total, 'used': used, 'remain': remain, 'code': b.get('code', -1),
+                    'expire': pack_expiry(b.get('user_entitlement_pack_list'))}
         except Exception:
             time.sleep(4 + attempt * 4); continue
     return None
@@ -607,6 +675,9 @@ def main():
             print('❌ [%s] 查询失败' % name)
             fail.append(name); out.append('❌ %s：查询失败' % name); continue
         line = '%s：已用 %s · 剩余 %s' % (name, cs.get('used'), cs.get('remain'))
+        exp = cs.get('expire')
+        if exp:
+            line += ' · 最近过期 %s' % fmt_expire(exp.get('ts'), exp.get('amount'))
         print('💰 ' + line)
         out.append('💰 ' + line)
         ok.append(name)

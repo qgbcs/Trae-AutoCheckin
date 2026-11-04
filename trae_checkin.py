@@ -7,6 +7,7 @@ Trae AutoCheckin · Trae 每日自动签到（抗 9074 限流版）
 
 📦 环境变量（!trae.json 不存在时使用）
   TRAE_ACCOUNTS / TRAE_REFRESH_TOKEN[_N] / TRAE_ACCESS_TOKEN / TRAE_ICUBE_AUTH 等
+  TRAE_EXPIRY=0 关闭签到后的积分到期查询（默认开）
   QYWX_TOKEN / WECHAT_WEBHOOK / PLUSPLUS_TOKEN 等推送配置不受影响
 """
 
@@ -1024,7 +1025,41 @@ def claim_with_retry(acc, cache):
     return False, last[0], last[1], None
 
 
-def credits_summary(acc):
+def _pack_expiry(packs, now=None):
+    """按到期时间汇总「仍有剩余」的积分包，返回最近一批及后续两批。"""
+    now = now or time.time()
+    buckets = {}
+    for p in packs or []:
+        if not isinstance(p, dict):
+            continue
+        info = p.get('entitlement_base_info') or {}
+        try:
+            limit = float((info.get('quota') or {}).get('credits_limit') or 0)
+        except Exception:
+            continue
+        if limit <= 0:
+            continue
+        used = (p.get('usage') or {}).get('credits_amount') or 0
+        try:
+            remain = max(limit - float(used), 0.0)
+        except Exception:
+            remain = 0.0
+        exp = p.get('expire_time') or info.get('end_time') or 0
+        try:
+            exp = int(exp)
+        except Exception:
+            exp = 0
+        if remain <= 0.0001 or exp <= now:
+            continue
+        buckets[exp] = buckets.get(exp, 0.0) + remain
+    rows = sorted(buckets.items())
+    if not rows:
+        return None
+    return {'ts': rows[0][0], 'amount': round(rows[0][1], 2),
+            'next': [{'ts': t, 'amount': round(a, 2)} for t, a in rows[1:3]]}
+
+
+def credits_info(acc):
     status, text = _post(EP_ENTITLE, ug_headers(acc['accessToken'], acc.get('deviceId')),
                          '{"require_usage": true}', 15)
     try:
@@ -1033,24 +1068,32 @@ def credits_summary(acc):
         return None
     root = d.get('data') or d
     us = root.get('usage_summary') or {}
+    packs = root.get('user_entitlement_pack_list') or []
+    remain = None
     try:
         total_amount, consumed = float(us.get('total_amount') or 0), float(us.get('consumed_amount') or 0)
         if total_amount > 0:
-            return total_amount - consumed
+            remain = round(total_amount - consumed, 2)
     except Exception:
         pass
-    try:
-        packs = root.get('user_entitlement_pack_list') or []
-        total, found = 0, False
-        for p in packs:
-            limit = ((p.get('entitlement_base_info') or {}).get('quota') or {}).get('credits_limit') or 0
-            used = (p.get('usage') or {}).get('credits_amount') or 0
-            if limit > 0:
-                found = True
-                total += max(limit - used, 0)
-        return total if found else None
-    except Exception:
-        return None
+    if remain is None:
+        try:
+            total, found = 0, False
+            for p in packs:
+                limit = ((p.get('entitlement_base_info') or {}).get('quota') or {}).get('credits_limit') or 0
+                used = (p.get('usage') or {}).get('credits_amount') or 0
+                if limit > 0:
+                    found = True
+                    total += max(limit - used, 0)
+            remain = round(total, 2) if found else None
+        except Exception:
+            remain = None
+    return {'remain': remain, 'expire': _pack_expiry(packs)}
+
+
+def credits_summary(acc):
+    info = credits_info(acc)
+    return info.get('remain') if info else None
 
 
 # ══════════════════ 推送 ══════════════════
@@ -1103,7 +1146,7 @@ def push(title, text):
 def checkin_account(acc, cache):
     name = acc.get('_name') or '(未知)'
     result = {'name': name, 'uid': acc.get('uid', '-'), 'icon': '✅',
-              'status': '失败', 'credits': '-', 'detail': '', '_claimed': False}
+              'status': '失败', 'credits': '-', 'detail': '', 'expire': None, '_claimed': False}
 
     if not acc.get('accessToken'):
         ok, msg = ensure_token(acc, cache) if acc.get('refreshToken') else (False, '解密后无 token')
@@ -1128,12 +1171,15 @@ def checkin_account(acc, cache):
     print('📊 [状态] 今日已签: %s   积分: %s   开放: %s' % (checked_in, credits, enable))
 
     if checked_in:
-        pts = credits_summary(acc)
+        info = credits_info(acc)
+        pts = info.get('remain') if info else None
         result['icon'] = '☑️'
         result['status'] = '已签到'
         result['credits'] = pts if pts is not None else credits
+        result['expire'] = info.get('expire') if info else None
         result['detail'] = ('今日已签，积分余额 %s' % _fmt(result['credits'])) if pts is not None \
             else '今日已签，积分 %s' % credits
+        result['detail'] = _with_expire(result['detail'], result['expire'])
         print('☑️  [结果] 今日已签到')
         return result
     if code in AUTH_FAIL_CODES:
@@ -1177,7 +1223,9 @@ def checkin_account(acc, cache):
                 set_cooldown(_acct_key(acc), cooldown_minutes())
                 print('⏳ [结果] 未确认到账，转下轮')
                 return result
-        pts = credits_summary(acc)
+        info = credits_info(acc)
+        pts = info.get('remain') if info else None
+        result['expire'] = info.get('expire') if info else None
         result['status'] = '签到成功'
         gain = ('，本次 +%s 积分' % _fmt(gained)) if gained else ''
         if pts is not None:
@@ -1187,12 +1235,15 @@ def checkin_account(acc, cache):
             _, credits_after, _, _, _ = status_of(acc['accessToken'], acc['deviceId'])
             result['credits'] = credits_after if credits_after is not None else credits
             result['detail'] = '签到成功（已回查确认），积分 %s → %s' % (credits, _fmt(result['credits']))
+        result['detail'] = _with_expire(result['detail'], result['expire'])
         print('🎉 [结果] 签到成功（已回查确认）')
     elif code == ALREADY_CODE:
+        info = credits_info(acc)
         result['icon'] = '☑️'
         result['status'] = '已签到'
-        result['credits'] = credits
-        result['detail'] = '今日已签到(9095)'
+        result['credits'] = info.get('remain') if (info and info.get('remain') is not None) else credits
+        result['expire'] = info.get('expire') if info else None
+        result['detail'] = _with_expire('今日已签到(9095)', result['expire'])
         print('☑️  [结果] 今日已签到')
     elif code == RATE_CODE:
         result['icon'] = '⏳'
@@ -1214,6 +1265,35 @@ def _fmt(v):
         return str(v)
 
 
+def _expire_text(exp):
+    """积分到期信息 → 北京时间（金额，剩余天数）。"""
+    if not exp:
+        return ''
+    try:
+        ts = int(exp.get('ts') if isinstance(exp, dict) else exp)
+    except Exception:
+        return ''
+    left = ts - int(time.time())
+    if left <= 0:
+        return ''
+    when = time.strftime('%Y-%m-%d %H:%M', time.gmtime(ts + 8 * 3600))
+    if left >= 86400:
+        left_s = '%d 天后' % (left // 86400)
+    elif left >= 3600:
+        left_s = '%d 小时后' % (left // 3600)
+    else:
+        left_s = '不到 1 小时'
+    amount = exp.get('amount') if isinstance(exp, dict) else None
+    if amount is None:
+        return '%s（%s）' % (when, left_s)
+    return '%s（%s 积分，%s）' % (when, _fmt(amount), left_s)
+
+
+def _with_expire(detail, exp):
+    t = _expire_text(exp)
+    return detail + ('；最近过期 %s' % t if t else '')
+
+
 # ══════════════════ 主流程 ══════════════════
 SOFT = ('待重试',)
 DEAD = ('未开放', '鉴权失败')
@@ -1229,15 +1309,33 @@ def main():
 
     results, pending = [], []
     state = load_state()
+    expiry_on = os.getenv('TRAE_EXPIRY', '1').strip() != '0'
+    expiry_queries = 0
     for acc in accounts:
         key = _acct_key(acc)
         rec = (state.get('done') or {}).get(key)
         if rec:
-            results.append({'name': acc.get('_name') or key,
-                            'uid': acc.get('uid', '-'), 'icon': '☑️', 'status': '已签到',
-                            'credits': rec.get('credits', '-'),
-                            'detail': '今日已完成（%s），跳过请求' % rec.get('at', '-')})
-            print('☑️  [%s] 今日已签到，跳过' % (acc.get('_name') or key))
+            name = acc.get('_name') or key
+            detail = '今日已完成（%s）' % rec.get('at', '-')
+            credits = rec.get('credits', '-')
+            exp = rec.get('expire')
+            if expiry_on and acc.get('accessToken'):
+                if expiry_queries:
+                    time.sleep(2)
+                expiry_queries += 1
+                info = credits_info(acc)
+                if info:
+                    if info.get('remain') is not None:
+                        credits = info['remain']
+                    exp = info.get('expire')
+            detail = _with_expire(detail, exp)
+            results.append({'name': name, 'uid': acc.get('uid', '-'), 'icon': '☑️',
+                            'status': '已签到', 'credits': credits, 'expire': exp,
+                            'detail': detail})
+            line = '☑️  [%s] 今日已签到' % name
+            if exp:
+                line += '；最近过期 %s' % _expire_text(exp)
+            print(line)
         else:
             left = cooldown_left(key)
             if left > 0:
@@ -1249,7 +1347,7 @@ def main():
         if any(cooldown_left(_acct_key(a)) > 0 for a in accounts):
             print('⏳ 全部待签账号都在冷却中，等冷却到点由 cron 补签')
         else:
-            print('✅ 全部账号今日均已完成，无需请求接口')
+            print('✅ 全部账号今日均已完成')
 
     batch = pick_batch(pending)
     if len(batch) < len(pending):
@@ -1279,7 +1377,7 @@ def main():
                 continue
             if r['status'] in ('签到成功', '已签到'):
                 mark_done(_acct_key(acc), {'status': r['status'], 'credits': r.get('credits'),
-                                           'at': bj()})
+                                           'expire': r.get('expire'), 'at': bj()})
             prev_claimed = bool(r.get('_claimed'))
             results.append(r)
         except Exception as e:
