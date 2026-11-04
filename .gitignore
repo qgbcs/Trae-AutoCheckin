@@ -30,3 +30,8 @@ venv/
 *.log
 *.bak
 .DS_Store
+
+# ---- 同步工具 / 临时脚本 ----
+.stfolder/
+.stignore
+pythonanywhere_login.py
