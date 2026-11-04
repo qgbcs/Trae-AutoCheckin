@@ -636,12 +636,15 @@ def mqtt_topics(machines):
 
 
 def find_account(items, uid, machine=''):
+    """按 uid 精确匹配；只有该机器下的空 uid 占位账号才允许接管。
+
+    同机器可以登录多个账号，按 machine 兜底会把别的账号覆盖掉，所以不再退化匹配。
+    """
     for a in items:
         if uid and str(a.get('uid') or '').strip() == uid:
             return a
-    # 远端 uid 与配置里的 uid 不一致时，退化为该机器的占位账号
     for a in items:
-        if machine and str(a.get('machine') or '').strip() == machine:
+        if machine and str(a.get('machine') or '').strip() == machine and not str(a.get('uid') or '').strip():
             return a
     return None
 
