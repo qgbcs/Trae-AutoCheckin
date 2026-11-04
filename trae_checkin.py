@@ -36,6 +36,9 @@ PUSHPLUS_URL = 'https://www.pushplus.plus/send'
 PLUSPLUS_TOKEN = os.getenv('PLUSPLUS_TOKEN', '')
 QYWX_TOKEN = os.getenv('QYWX_TOKEN') or os.getenv('WECHAT_WEBHOOK') or ''
 
+# --print_req：把运行过程中所有外发 HTTP 请求打印出来（默认关闭）
+PRINT_REQ = '--print_req' in sys.argv
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCAL_ACCOUNTS_FILE = os.path.join(HERE, '!trae.json')
 DEVICE_ID_FILE = os.path.join(HERE, '.trae_device_ids.json')
@@ -247,15 +250,16 @@ def today_str():
 
 
 def acct_name(a, fallback=''):
-    """统一展示名：remark.name；没有就显示 {uid:数字}。"""
+    """统一展示名：remark.name；没有就显示 {uid:数字}；remark 里有手机号则追加在用户名后。"""
     rem = a.get('remark') if isinstance(a.get('remark'), dict) else {}
     n = str(rem.get('name') or '').strip()
     if n:
-        return n
-    uid = str(a.get('uid') or '').strip()
-    if uid:
-        return '{uid:%s}' % uid
-    return fallback or '账号'
+        base = n
+    else:
+        uid = str(a.get('uid') or '').strip()
+        base = '{uid:%s}' % uid if uid else (fallback or '账号')
+    phone = str(rem.get('phone') or rem.get('phoneMasked') or '').strip()
+    return '%s %s' % (base, phone) if phone else base
 
 
 def load_state():
@@ -359,7 +363,43 @@ def log_head(title):
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def _req_repr(data=None, files=None, proxies=None, method='POST',
+              verify=False, timeout=9, url='', headers=None, max_bytes=200):
+    """打印一条外发请求的可读描述；data 超过 max_bytes 只显示前一段与总长度。"""
+    def _bytes_repr(b):
+        if b is None:
+            return 'None'
+        if isinstance(b, (bytes, bytearray)):
+            b = bytes(b)
+            if len(b) > max_bytes:
+                shown = repr(b[:max_bytes])
+                return '%s...#%s' % (shown, _hsize(len(b)))
+            return repr(b)
+        return repr(b)
+
+    def _hsize(n):
+        for unit in ('B', 'KiB', 'MiB', 'GiB'):
+            if n < 1024 or unit == 'GiB':
+                return '%.3f %s' % (n, unit)
+            n /= 1024
+
+    parts = [
+        'data=%s' % _bytes_repr(data),
+        'files=%r' % files,
+        'headers=%r' % (headers or {}),
+        'proxies=%r' % (proxies or {}),
+        'method=%r' % method,
+        'verify=%r' % verify,
+        'timeout=%r' % timeout,
+        'url=%r' % url,
+    ]
+    return 'requests.request(' + ','.join(parts) + ',)'
+
+
 def _post(url, headers, body='{}', timeout=30):
+    if PRINT_REQ:
+        print(_req_repr(data=body, files=None, proxies=None, headers=headers,
+                        method='POST', verify=False, timeout=timeout, url=url))
     req = urllib.request.Request(url, data=(body.encode('utf-8') if isinstance(body, str) else body),
                                  headers=headers, method='POST')
     try:
@@ -806,7 +846,10 @@ def pick(d, *candidates):
 def normalize(d, src, name='', real=''):
     uid = str(pick(d, 'uid', 'userId', 'user_id'))
     rem = d.get('remark') if isinstance(d.get('remark'), dict) else {}
+    remark = dict(rem)
     nm = str(rem.get('name') or '').strip() or str(name or '').strip()
+    if nm:
+        remark['name'] = nm
     return {'accessToken': pick(d, 'accessToken', 'token', 'access_token'),
             'refreshToken': pick(d, 'refreshToken', 'refresh_token'),
             'deviceId': pick(d, 'deviceId', 'device_id') or (real or ''),
@@ -815,9 +858,8 @@ def normalize(d, src, name='', real=''):
             'machineId': pick(d, 'machineId', 'machine_id'),
             'deviceName': pick(d, 'deviceName', 'device_name'),
             'uid': uid,
-            'remark': {'name': nm} if nm else {},
-            '_src': src, '_name': acct_name({'uid': uid, 'remark': {'name': nm} if nm else {}},
-                                            name or '账号')}
+            'remark': remark,
+            '_src': src, '_name': acct_name({'uid': uid, 'remark': remark}, name or '账号')}
 
 
 def build_account(raw, name):
@@ -1123,9 +1165,12 @@ def notify(text, title=''):
         raw = body.encode('utf-8')
         if len(raw) > 2000:
             body = raw[:2000].decode('utf-8', 'ignore')
-        req = urllib.request.Request(QYWX_URL + key,
-                                    data=json.dumps({'msgtype': 'text',
-                                                     'text': {'content': body}}).encode('utf-8'),
+        payload = json.dumps({'msgtype': 'text', 'text': {'content': body}}).encode('utf-8')
+        if PRINT_REQ:
+            print(_req_repr(data=payload, files=None, proxies=None,
+                            headers={'Content-Type': 'application/json'},
+                            method='POST', verify=False, timeout=10, url=QYWX_URL + key))
+        req = urllib.request.Request(QYWX_URL + key, data=payload,
                                     headers={'Content-Type': 'application/json'})
         res = json.loads(urllib.request.urlopen(req, timeout=10).read().decode('utf-8'))
         ok = res.get('errcode') == 0
@@ -1140,9 +1185,13 @@ def notify_pushplus(title, content):
     if not PLUSPLUS_TOKEN:
         return
     try:
-        req = urllib.request.Request(PUSHPLUS_URL,
-                                    data=json.dumps({'token': PLUSPLUS_TOKEN, 'title': title,
-                                                     'content': content, 'template': 'txt'}).encode('utf-8'),
+        payload = json.dumps({'token': PLUSPLUS_TOKEN, 'title': title,
+                              'content': content, 'template': 'txt'}).encode('utf-8')
+        if PRINT_REQ:
+            print(_req_repr(data=payload, files=None, proxies=None,
+                            headers={'Content-Type': 'application/json'},
+                            method='POST', verify=False, timeout=10, url=PUSHPLUS_URL))
+        req = urllib.request.Request(PUSHPLUS_URL, data=payload,
                                     headers={'Content-Type': 'application/json'}, method='POST')
         urllib.request.urlopen(req, timeout=10)
         print('✅ [PushPlus] 推送成功')
