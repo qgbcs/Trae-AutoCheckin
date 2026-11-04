@@ -509,8 +509,10 @@ def device_keys_for(acc):
     pub = norm_pem(str(acc.get('devicePubPem') or '') or os.getenv('TRAE_DEVICE_PUB_PEM', ''))
     did = str(acc.get('deviceId') or '').strip()
     mid = str(acc.get('machineId') or '').strip() or os.getenv('TRAE_MACHINE_ID', '').strip()
+    dname = str(acc.get('deviceName') or '').strip()
     if priv and pub and did:
-        return {'deviceId': did, 'privateKeyPem': priv, 'publicKeyPem': pub, 'machineId': mid}
+        return {'deviceId': did, 'privateKeyPem': priv, 'publicKeyPem': pub,
+                'machineId': mid, 'deviceName': dname}
     local = local_device_keys()
     if local and priv and pub:
         local['privateKeyPem'] = priv
@@ -527,7 +529,8 @@ def device_proof(path, refresh_token, keys, client_id=None, platform_code='IDE_P
              'Signature': ec_sign(keys['privateKeyPem'], canonical.encode('utf-8'))}
     info = {'DeviceID': keys.get('deviceId') or '', 'MachineID': keys.get('machineId') or '',
             'PlatformCode': platform_code, 'DeviceType': 'PC',
-            'DeviceName': os.getenv('TRAE_DEVICE_NAME', '').strip() or platform.node() or 'PC',
+            'DeviceName': (keys.get('deviceName')
+                           or os.getenv('TRAE_DEVICE_NAME', '').strip() or platform.node() or 'PC'),
             'DeviceModel': os.getenv('TRAE_DEVICE_MODEL', '').strip(),
             'ClientVersion': IdeVersion, 'DevicePublicKey': keys['publicKeyPem'],
             'DeviceBrand': os.getenv('TRAE_DEVICE_BRAND', '').strip(), 'DeviceCPU': '',
@@ -635,7 +638,8 @@ def persist_local_json(acc):
     try:
         with open(LOCAL_ACCOUNTS_FILE, 'r', encoding='utf-8') as fh:
             data = json.load(fh)
-        items = data if isinstance(data, list) else [data]
+        v2 = isinstance(data, dict) and isinstance(data.get('accounts'), list)
+        items = data['accounts'] if v2 else (data if isinstance(data, list) else [data])
         for a in items:
             if not isinstance(a, dict):
                 continue
@@ -643,11 +647,12 @@ def persist_local_json(acc):
             fname = acct_name(a)
             if not ((uid and fuid == uid) or (name and fname == name)):
                 continue
-            if a.get('accessToken') == acc['accessToken'] and a.get('refreshToken') == acc.get('refreshToken'):
+            node = a.setdefault('credential', {}) if v2 else a
+            if node.get('accessToken') == acc['accessToken'] and node.get('refreshToken') == acc.get('refreshToken'):
                 return
-            a['accessToken'] = acc['accessToken']
+            node['accessToken'] = acc['accessToken']
             if acc.get('refreshToken'):
-                a['refreshToken'] = acc['refreshToken']
+                node['refreshToken'] = acc['refreshToken']
             tmp = LOCAL_ACCOUNTS_FILE + '.tmp'
             with open(tmp, 'w', encoding='utf-8') as fh:
                 json.dump(data, fh, ensure_ascii=False, indent=2)
@@ -808,6 +813,7 @@ def normalize(d, src, name='', real=''):
             'deviceKeyPem': pick(d, 'deviceKeyPem', 'device_key_pem'),
             'devicePubPem': pick(d, 'devicePubPem', 'device_pub_pem'),
             'machineId': pick(d, 'machineId', 'machine_id'),
+            'deviceName': pick(d, 'deviceName', 'device_name'),
             'uid': uid,
             'remark': {'name': nm} if nm else {},
             '_src': src, '_name': acct_name({'uid': uid, 'remark': {'name': nm} if nm else {}},
@@ -816,6 +822,13 @@ def normalize(d, src, name='', real=''):
 
 def build_account(raw, name):
     name = name or acct_name(raw, '账号')
+    if isinstance(raw.get('credential'), dict) or isinstance(raw.get('device'), dict):
+        flat = dict(raw)
+        flat.pop('credential', None)
+        flat.pop('device', None)
+        flat.update({k: v for k, v in (raw.get('credential') or {}).items() if v})
+        flat.update({k: v for k, v in (raw.get('device') or {}).items() if v})
+        raw = flat
     if raw.get('accessToken'):
         return normalize(raw, 'accounts.json(明文token)', name, str(raw.get('deviceId') or ''))
     if raw.get('icubeAuth'):
@@ -875,9 +888,9 @@ def _load_local_json_accounts():
         print('⚠️  [!trae.json] 读取失败: %s（回退环境变量）' % e, file=sys.stderr)
         return None
     if isinstance(data, dict):
-        data = [data]
+        data = data['accounts'] if isinstance(data.get('accounts'), list) else [data]
     if not isinstance(data, list):
-        print('⚠️  [!trae.json] 结构不是数组（回退环境变量）', file=sys.stderr)
+        print('⚠️  [!trae.json] 结构不是数组或 {"accounts":[...]}（回退环境变量）', file=sys.stderr)
         return None
     accounts = []
     for i, raw in enumerate(data):
