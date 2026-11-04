@@ -19,51 +19,64 @@ accessToken / refreshToken / 设备私钥，并合并写回同目录 !trae.json�
   mqtt 字段里，不写进代码。私钥日志只显示前缀与 sha256 指纹。
 
 使用：
-  python trae_remote_creds.py                 # 抓取配置里所有带 mqtt 的账号
-  python trae_remote_creds.py --host mqtt:lenovo  # 只抓指定 MQTT 通道（可重复/逗号分隔）
-  python trae_remote_creds.py --host local    # 只处理本机抓取的账号
-  python trae_remote_creds.py --dry-run       # 只解析、不写文件
-  python trae_remote_creds.py --verify        # 写完立即查一次积分接口
-  python trae_remote_creds.py --refresh       # 强制用设备证明续期一次（会轮换 RT）
-  python trae_remote_creds.py --list          # 查看配置里的主机/账号对应关系
-  python trae_remote_creds.py --userinfo      # 只补全 remark（掩码手机号/注册时间等）
+  python trae_remote_creds.py                    # 抓取 machines 里所有配了 mqtt 的机器
+  python trae_remote_creds.py --host lenovo      # 只抓指定机器（值就是 machines 的键，可重复/逗号分隔）
+  python trae_remote_creds.py --local            # 只读本机 storage.json（不联网、不走 MQTT）
+  python trae_remote_creds.py --dry-run          # 只解析、不写文件
+  python trae_remote_creds.py --verify           # 写完立即查一次积分接口
+  python trae_remote_creds.py --refresh          # 强制用设备证明续期一次（会轮换 RT）
+  python trae_remote_creds.py --list             # 查看 machines 与账号对应关系
+  python trae_remote_creds.py --userinfo         # 只补全 remark（掩码手机号/注册时间等）
 
-字段说明：
-  - 顶层只保留脚本真正要用的字段：accessToken / refreshToken / uid / deviceId /
-    deviceKeyPem / devicePubPem / machineId / host（和可选的 mqtt 配置）。
-  - host 是“用哪条通道抓这份凭据”的功能键，值只有两种写法：
-      local            本机 storage.json
-      mqtt:<topic>     走 MQTT 通道，topic 即 mqtt.requestTopic（如 mqtt:lenovo）
-    抓取、--host 过滤、账号匹配都靠它；--host 接受同样的写法（裸 topic 会自动补 mqtt:）。
-  - hostName（远端机器名）、sourceStorage（storage.json 路径）、fetchedAt（最近抓取
-    时间）、tokenExpiresAt（token 过期时间）只是给人看的，全部放在 remark。
-  - 不再有 credentialSource：local / mqtt 已由 host 表达，属冗余字段，迁移时直接丢弃。
-  - 每个账号的 "remark" 是自由注释区，所有脚本都不读取、不影响运行；可以放
-    name / phoneMasked / 备注 / 归属人 / tags 等任意信息，后续新字段也不会破坏凭据逻辑。
-  - remark 里的时间统一为北京时间 YYYY-MM-DD HH:MM:SS（ISO8601 会自动转换）。
-
-!trae.json 中远端账号示例（密钥只放这里，不要写进代码）：
+配置结构（v2，键就是 MQTT topic）：
   {
-    "uid": "<远端账号 uid>",
-    "deviceId": "<设备号>",
-    "host": "mqtt:<topic>",
-    "remark": {
-      "name": "<账号显示名>",
-      "hostName": "<远端机器名>",
-      "sourceStorage": "<远端 storage.json 路径>",
-      "fetchedAt": "2026-10-30 11:06:55",
-      "tokenExpiresAt": "2026-11-13 11:06:55",
-      "phoneMasked": "175******96",
-      "registerTime": "2025-07-27 23:51:40"
+    "version": 2,
+    "machines": {
+      "<topic>": {                        # 键即该机器的唯一 MQTT topic / 机器别名
+        "hostname": "<机器名>",            # 运行时身份判定用（machineId 优先）
+        "machineId": "<telemetry.machineId>",
+        "storagePath": "<可选：storage.json 绝对路径>",
+        "mqtt": {                         # 只有需要远程抓取时才写
+          "privateKey": "<私钥或整数表达式>",
+          "minBrokerCount": 6,
+          "timeout": 20,
+          "repoPath": "<multi_mqtt 仓库路径>"
+        }
+      }
     },
-    "mqtt": {
-      "requestTopic": "<下发 topic>",
-      "privateKey": "<私钥或整数表达式>",
-      "minBrokerCount": 6,
-      "timeout": 20,
-      "repoPath": "<multi_mqtt 仓库路径>"
-    }
+    "accounts": [
+      {
+        "uid": "<账号 uid>",
+        "machine": "<topic>",             # 归属机器，必须是 machines 里存在的键
+        "credential": {"accessToken": "…", "refreshToken": "…"},
+        "device": {
+          "deviceId": "<设备号>",
+          "deviceKeyPem": "<私钥 PEM>",
+          "devicePubPem": "<公钥 PEM>",
+          "machineId": "<签发机器的 machineId>",
+          "deviceName": "<签发机器名>"       # 跨机续期必须固定，不能取 platform.node()
+        },
+        "remark": {
+          "name": "<账号显示名>",
+          "hostName": "<远端机器名>",
+          "sourceStorage": "<远端 storage.json 路径>",
+          "fetchedAt": "2026-10-30 11:06:55",
+          "tokenExpiresAt": "2026-11-13 11:06:55",
+          "phoneMasked": "175******96",
+          "registerTime": "2025-07-27 23:51:40"
+        }
+      }
+    ]
   }
+
+字段约定：
+  - machines 的键就是这台机器的 MQTT topic（唯一）；本机归属按 machineId 优先、hostname 其次自动判定，
+    所以配置里不再写 host=local 这类相对值，local 只在运行时出现。
+  - 本机与远端同时可用时优先本机：本机直接读 storage.json，不需要走 MQTT。
+  - 账号里不再有 host/mqtt 字段：用哪条通道抓、走哪个 topic，全部由 machine → machines 表达。
+  - remark 是自由注释区，所有脚本都不读取、不影响运行；可以放 name / phoneMasked / 备注 / tags。
+  - remark 里的时间统一为北京时间 YYYY-MM-DD HH:MM:SS（ISO8601 会自动转换）。
+  - 旧版数组（账号自带 host/mqtt）在读取时会自动迁移成 v2 结构，无需手工转换。
 
 实测结论（补充说明）：
   - code=10101 不等于 refreshToken 过期。补上签发机器的 DeviceProof 后，
@@ -513,50 +526,144 @@ def migrate_account(a):
     return a
 
 
-def load_items(path):
+CONFIG_VERSION = 2
+CRED_KEYS = ('accessToken', 'refreshToken')
+DEV_KEYS = ('deviceId', 'deviceKeyPem', 'devicePubPem', 'machineId', 'deviceName')
+
+
+def _to_flat(a):
+    """v2 账号 → 脚本内部使用的扁平字典（保留 machine，供 phone/日志）。"""
+    flat = dict(a)
+    cred, dev = a.get('credential'), a.get('device')
+    flat.pop('credential', None)
+    flat.pop('device', None)
+    if isinstance(cred, dict):
+        flat.update({k: v for k, v in cred.items() if v})
+    if isinstance(dev, dict):
+        flat.update({k: v for k, v in dev.items() if v})
+    flat['machine'] = str(a.get('machine') or flat.get('machine') or '').strip()
+    return flat
+
+
+def _to_v2(a):
+    out = {'uid': str(a.get('uid') or '').strip(),
+           'machine': str(a.get('machine') or '').strip()}
+    cred = {k: a[k] for k in CRED_KEYS if a.get(k)}
+    dev = {k: a[k] for k in DEV_KEYS if a.get(k)}
+    if cred:
+        out['credential'] = cred
+    if dev:
+        out['device'] = dev
+    rem = a.get('remark')
+    if isinstance(rem, dict) and rem:
+        out['remark'] = rem
+    return out
+
+
+def _migrate_v1(data):
+    """旧数组 → v2：host=mqtt:<topic> 归到该 topic；host=local 按 hostName 归组。"""
+    items = data if isinstance(data, list) else [data]
+    machines, accounts = {}, []
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        a = migrate_account(dict(raw))
+        host = canon_host(a.get('host') or '')
+        rem = rem_of(a)
+        hn = str(rem.get('hostName') or '').strip()
+        key = host[5:] if host.startswith('mqtt:') else (hn or 'unknown')
+        m = machines.setdefault(key, {'hostname': hn, 'machineId': a.get('machineId') or ''})
+        cfg = a.get('mqtt') or {}
+        if cfg and not m.get('mqtt'):
+            m['mqtt'] = {k: v for k, v in cfg.items() if k != 'requestTopic'}
+        flat = {k: v for k, v in a.items() if k not in ('host', 'mqtt')}
+        flat['machine'] = key
+        # 旧配置没有 deviceName：用抓取时的 hostName 固定下来，避免跨机续期取到本机名
+        if not flat.get('deviceName') and hn:
+            flat['deviceName'] = hn
+        accounts.append(flat)
+    return {'version': CONFIG_VERSION, 'machines': machines, 'accounts': accounts}
+
+
+def _attach_machines(cfg):
+    """把 machines[..].mqtt 挂到扁平账号上：requestTopic 由键补全，兼容旧调用方。"""
+    for a in cfg['accounts']:
+        key = str(a.get('machine') or '').strip()
+        m = cfg['machines'].get(key) or {}
+        mqtt = dict(m.get('mqtt') or {})
+        if mqtt:
+            mqtt['requestTopic'] = key
+            a['mqtt'] = mqtt
+        a['machine'] = key
+    return cfg
+
+
+def load_config(path):
+    """读 v2（或旧数组并迁移）→ {version, machines, accounts(扁平)}。"""
     with open(path, 'r', encoding='utf-8') as fh:
         data = json.load(fh)
-    items = data if isinstance(data, list) else [data]
-    return [migrate_account(a) for a in items if isinstance(a, dict)]
+    if isinstance(data, dict) and isinstance(data.get('accounts'), list):
+        cfg = {'version': int(data.get('version') or CONFIG_VERSION),
+               'machines': dict(data.get('machines') or {}),
+               'accounts': [_to_flat(a) for a in data['accounts'] if isinstance(a, dict)]}
+    else:
+        cfg = _migrate_v1(data)
+    return _attach_machines(cfg)
+
+
+def load_items(path):
+    return load_config(path)['accounts']
 
 
 def save_items(path, items):
+    """按 v2 写回：machines 原样保留，accounts 由扁平条目重建。"""
+    try:
+        machines = load_config(path).get('machines') or {}
+    except Exception:
+        machines = {}
+    data = {'version': CONFIG_VERSION, 'machines': machines,
+            'accounts': [_to_v2(a) for a in items if isinstance(a, dict)]}
     tmp = path + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as fh:
-        json.dump(items, fh, ensure_ascii=False, indent=2)
+        json.dump(data, fh, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
 
 
-def mqtt_hosts(items):
-    """把配置里出现过的 MQTT 主机去重成 {host: 第一个 mqtt 配置}。"""
-    hosts = {}
-    for a in items:
-        cfg = a.get('mqtt') or {}
-        topic = canon_host(cfg.get('requestTopic') or a.get('host') or '')
-        if cfg and topic and topic not in hosts:
-            hosts[topic] = cfg
-    return hosts
+def mqtt_topics(machines):
+    """可远程抓取的机器：键=topic，且配了 mqtt。"""
+    return [t for t, m in (machines or {}).items()
+            if isinstance(m, dict) and m.get('mqtt')]
 
 
-def find_account(items, uid, topic):
+def find_account(items, uid, machine=''):
     for a in items:
         if uid and str(a.get('uid') or '').strip() == uid:
             return a
-    # 远端 uid 与配置里的 uid 不一致时，退化为按 host 匹配占位账号
+    # 远端 uid 与配置里的 uid 不一致时，退化为该机器的占位账号
     for a in items:
-        cfg = a.get('mqtt') or {}
-        if canon_host(cfg.get('requestTopic') or a.get('host') or '') == canon_host(topic):
+        if machine and str(a.get('machine') or '').strip() == machine:
             return a
     return None
 
 
-# ══════════════════ 合并 ══════════════════
-def merge_account(item, remote, account_json, device_json, host_cfg, local=False):
-    """把读取结果合并进配置项，返回变更字段列表。
+def machine_of(identity, machines, fallback=''):
+    """按 machineId / hostname 定位 machines 的键（键=MQTT topic）。"""
+    identity = identity or {}
+    mid = str(identity.get('machineId') or '').strip()
+    hn = str(identity.get('host') or identity.get('hostname') or '').strip()
+    for key, m in (machines or {}).items():
+        if not isinstance(m, dict):
+            continue
+        if mid and str(m.get('machineId') or '').strip() == mid:
+            return key
+        if hn and str(m.get('hostname') or '').strip() == hn:
+            return key
+    return fallback if fallback in (machines or {}) else ''
 
-    远端 Trae 客户端可能很久没开，它手里的 accessToken 可能比本地续期后的更旧；
-    因此只有远端 token 更新时才覆盖本地 token，避免把本地刚轮换的新链写回旧链。
-    """
+
+# ══════════════════ 合并 ══════════════════
+def merge_account(item, remote, account_json, device_json, host_cfg, local=False, machine=''):
+    """把读取结果合并进配置项，返回变更字段列表。"""
     changes = []
     now = int(time.time())
     at = account_json.get('token') or account_json.get('accessToken') or ''
@@ -594,13 +701,10 @@ def merge_account(item, remote, account_json, device_json, host_cfg, local=False
     put('deviceKeyPem', priv)
     put('devicePubPem', pub)
     put('machineId', (remote.get('machineId') or '').strip())
+    put('deviceName', (remote.get('host') or '').strip())
+    put('machine', machine)
     put_rem('hostName', remote.get('host') or platform.node())
     put_rem('sourceStorage', remote.get('storage'))
-    if local:
-        put('host', 'local')
-    else:
-        put('host', canon_host((host_cfg or {}).get('requestTopic') or item.get('host') or ''))
-        item.setdefault('mqtt', dict(host_cfg or {}))
     item['remark'] = rem
     put_rem('fetchedAt', fmt_ts(now))
     put_rem('tokenExpiresAt', fmt_ts(jwt_exp(at_use)))
@@ -707,7 +811,8 @@ def force_refresh(item):
     keys = {'deviceId': str(item.get('deviceId') or ''),
             'privateKeyPem': item.get('deviceKeyPem') or '',
             'publicKeyPem': item.get('devicePubPem') or '',
-            'machineId': item.get('machineId') or ''}
+            'machineId': item.get('machineId') or '',
+            'deviceName': item.get('deviceName') or ''}
     if not (keys['deviceId'] and keys['privateKeyPem'] and keys['publicKeyPem']):
         return None, '缺少设备私钥，无法做 DeviceProof 续期'
     new_at, new_rt, msg = mon.refresh(item.get('refreshToken') or '', keys)
@@ -721,10 +826,13 @@ def force_refresh(item):
 
 
 # ══════════════════ 主流程 ══════════════════
-def run_one(topic, host_cfg, items, args):
+def run_one(topic, machines, items, args):
     log('─' * 58)
     log('▶ 目标通道: %s' % topic)
-    storage_path = str(host_cfg.get('storagePath') or '').strip()
+    machine_cfg = machines.get(topic) or {}
+    host_cfg = dict(machine_cfg.get('mqtt') or {})
+    host_cfg['requestTopic'] = topic
+    storage_path = str(machine_cfg.get('storagePath') or '').strip()
     log('① 远端定位 storage.json%s' % ('（使用配置路径）' if storage_path else '（自动探测 Trae CN / SOLO）'))
     remote = rpc_fetch(host_cfg, storage_path)
     log('② 远端环境: host=%s os=%s %s storage=%s mtime=%s'
@@ -760,7 +868,9 @@ def run_one(topic, host_cfg, items, args):
         items.append(item)
     else:
         log('⑤ 配置中命中账号: %s' % acct_name(item, '(空)'))
-    changes, uid, at, rt, did, note = merge_account(item, remote, account_json, device_json, host_cfg)
+    changes, uid, at, rt, did, note = merge_account(
+        item, remote, account_json, device_json, host_cfg, local=False,
+        machine=machine_of(remote, machines, topic) or topic)
     log('⑥ 合并字段: %s' % (', '.join(changes) if changes else '无变化（已是最新）'))
     if note:
         log('   ℹ️  %s' % note)
@@ -799,14 +909,23 @@ def run_one(topic, host_cfg, items, args):
     return item
 
 
-def run_local(items, args):
-    """本机 Trae 已登录时，直接读 storage.json（零网络、零 MQTT）。"""
+def run_local(items, machines, args):
+    """本机 Trae 已登录时，直接读 storage.json（零网络、零 MQTT）。
+
+    本机归属哪台机器：按 machineId 优先、hostname 其次去 machines 里找键（键=MQTT topic）。
+    """
     log('─' * 58)
     log('▶ 本机 storage.json（不联网）')
     blob = local_blob(str(args.storage_path or ''))
     log('① 路径: %s（mtime=%s）' % (blob.get('storage'), fmt_ts(blob.get('mtime'))))
     log('② 本机环境: host=%s os=%s %s did=%s'
         % (blob.get('host'), blob.get('os'), blob.get('osver'), blob.get('did') or '-'))
+    key = machine_of(blob, machines)
+    if not key:
+        raise RuntimeError('!trae.json 的 machines 里没有本机（machineId=%s hostname=%s 都不匹配）；'
+                           '请加一条 machines 项，键就是该机器的 MQTT topic'
+                           % ((blob.get('machineId') or '-')[:16] + '…', blob.get('host') or '-'))
+    log('   本机归属 machines 键: %s' % key)
     if not blob.get('cloudide') or not blob.get('device'):
         raise RuntimeError('本机 storage.json 缺少登录凭据（Trae 未登录？）')
     log('③ 本地解密凭据块（AES-128-CBC + SHA-512 校验）')
@@ -819,16 +938,18 @@ def run_local(items, args):
     uid = str(account_json.get('userId') or jwt_uid(at) or '')
     log('④ 解析 token: uid=%s accessToken=%s exp=%s(%s) refreshToken=%s'
         % (uid, fp(at), jwt_exp(at), fmt_ts(jwt_exp(at)), fp(rt)))
-    item = find_account(items, uid, 'local')
+    item = find_account(items, uid, key)
     if item is None:
         if not args.add:
-            raise RuntimeError('配置里没有 uid=%s；如确需接入请加 --add' % (uid or '(空)'))
+            raise RuntimeError('配置里没有 uid=%s（machines 键 %s 下也没有占位账号）；如确需接入请加 --add'
+                               % (uid or '(空)', key))
         log('⑤ 配置中没有该账号，新增一条（--add）')
         item = {}
         items.append(item)
     else:
         log('⑤ 配置中命中账号: %s' % acct_name(item, '(空)'))
-    changes, uid, at, rt, did, note = merge_account(item, blob, account_json, device_json, None, local=True)
+    changes, uid, at, rt, did, note = merge_account(
+        item, blob, account_json, device_json, None, local=True, machine=key)
     log('⑥ 合并字段: %s' % (', '.join(changes) if changes else '无变化（已是最新）'))
     if note:
         log('   ℹ️  %s' % note)
@@ -882,33 +1003,46 @@ def main():
         _LOG_PATH = LOG_FILE
 
     try:
-        items = load_items(args.config)
+        cfg = load_config(args.config)
     except Exception as e:
         print('❌ 读取配置失败: %s' % e)
         return 2
-    hosts = mqtt_hosts(items)
+    machines, items = cfg['machines'], cfg['accounts']
+    topics = mqtt_topics(machines)
     if args.list:
-        print('配置文件: %s' % args.config)
+        print('配置文件: %s（version=%s）' % (args.config, cfg.get('version')))
+        print('machines（键=MQTT topic）:')
+        for k, m in machines.items():
+            if not isinstance(m, dict):
+                continue
+            mq = m.get('mqtt') if isinstance(m.get('mqtt'), dict) else None
+            print('  - %s: hostname=%s machineId=%s mqtt=%s'
+                  % (k, m.get('hostname') or '-', m.get('machineId') or '-',
+                     'on(privateKey=%s)' % mask_key(mq.get('privateKey')) if mq else 'off'))
+        if not machines:
+            print('  (无)')
+        print('accounts:')
         for a in items:
-            cfg = a.get('mqtt') or {}
             rem = a.get('remark') if isinstance(a.get('remark'), dict) else {}
-            print('  - uid=%s name=%s host=%s(%s) topic=%s key=%s did=%s fetched=%s exp=%s'
-                  % (a.get('uid') or '-', acct_name(a), a.get('host') or '-',
-                     rem.get('hostName') or '-',
-                     cfg.get('requestTopic') or '-', mask_key(cfg.get('privateKey')),
-                     a.get('deviceId') or '-', rem_time(a, 'fetchedAt'),
-                     rem_time(a, 'tokenExpiresAt')))
-        if not hosts:
-            print('  (没有带 mqtt 配置的账号)')
+            print('  - uid=%s name=%s machine=%s hostName=%s did=%s fetched=%s exp=%s'
+                  % (a.get('uid') or '-', acct_name(a), a.get('machine') or '-',
+                     rem.get('hostName') or '-', a.get('deviceId') or '-',
+                     rem_time(a, 'fetchedAt'), rem_time(a, 'tokenExpiresAt')))
+        if not items:
+            print('  (无)')
         return 0
     want = []
     for h in args.host:
-        want += [canon_host(x) for x in str(h).replace('，', ',').split(',') if x.strip()]
+        for x in str(h).replace('，', ',').split(','):
+            x = x.strip()
+            if not x:
+                continue
+            want.append('local' if x == 'local' else (x[5:] if x.startswith('mqtt:') else x))
     if args.local or 'local' in want:
         log('══ Trae 本机凭据读取 ══')
-        log('配置: %s（%d 个账号）' % (args.config, len(items)))
+        log('配置: %s（%d 个账号 / %d 个 machine）' % (args.config, len(items), len(machines)))
         try:
-            run_local(items, args)
+            run_local(items, machines, args)
         except Exception as e:
             log('❌ 本机读取失败: %s' % e)
             return 1
@@ -918,22 +1052,23 @@ def main():
             return 0
     if args.userinfo and not args.host:
         return enrich_all(items, args)
-    if not hosts:
-        print('❌ !trae.json 里没有带 mqtt 配置的账号。')
-        print('   请给远端账号加 mqtt.requestTopic/privateKey/minBrokerCount（密钥不要写进代码）。')
+    if not topics:
+        print('❌ !trae.json 的 machines 里没有配 mqtt 的机器。')
+        print('   请在 machines.<topic>.mqtt 里写 privateKey/minBrokerCount（密钥不要写进代码），')
+        print('   键就是该机器的 MQTT topic。')
         return 2
 
-    targets = [h for h in hosts if not want or h in want]
+    targets = [t for t in topics if not want or t in want]
     if want and not targets:
-        print('❌ 未匹配到通道: %s（可用: %s）' % (','.join(want), ','.join(hosts)))
+        print('❌ 未匹配到机器: %s（可用: %s）' % (','.join(want), ','.join(topics)))
         return 2
 
     log('══ Trae 远端凭据抓取 ══')
-    log('配置: %s（%d 个账号，%d 个 MQTT 主机）' % (args.config, len(items), len(targets)))
+    log('配置: %s（%d 个账号，%d 个可远程的 machine）' % (args.config, len(items), len(targets)))
     ok, fail = 0, 0
     for topic in targets:
         try:
-            run_one(topic, hosts[topic], items, args)
+            run_one(topic, machines, items, args)
             ok += 1
         except Exception as e:
             fail += 1

@@ -21,7 +21,7 @@ Trae 账号手机号 · trae_phone.py
   python trae_phone.py                       # 列出账号：name / uid / 掩码 / remark.phone / 一致性
   python trae_phone.py --probe               # 逐项打印每个来源的原始结果（证据）
   python trae_phone.py --scan-local          # 扫本机 Trae 日志与 state.vscdb，找匹配掩码的号码
-  python trae_phone.py --scan-remote mqtt:lenovo   # 走 MQTT 扫远端机器日志（复用 mqtt 配置）
+  python trae_phone.py --scan-remote lenovo   # 走 MQTT 扫远端机器日志（值就是 machines 的键）
   python trae_phone.py --set <uid> 13800138000     # 记录全号；与掩码不一致会拒绝（--force 可强制）
   python trae_phone.py --verify              # 重新查一次掩码，校验 remark.phone
   python trae_phone.py --no-net              # 完全离线，只用 remark 里已有的掩码
@@ -280,7 +280,7 @@ def probe(accounts, online=True):
     for a in accounts:
         tok = str(a.get('accessToken') or '').strip()
         rem = trc.rem_of(a)
-        print('\n【%s】uid=%s host=%s' % (trc.acct_name(a), a.get('uid') or '-', a.get('host') or '-'))
+        print('\n【%s】uid=%s machine=%s' % (trc.acct_name(a), a.get('uid') or '-', a.get('machine') or '-'))
         if not online or not tok:
             print('   (离线/无 token，跳过接口)')
             continue
@@ -303,7 +303,7 @@ def main():
     ap.add_argument('--config', default=CONFIG_FILE, help='配置文件（默认同目录 !trae.json）')
     ap.add_argument('--probe', action='store_true', help='逐项打印每个来源的原始结果（证据）')
     ap.add_argument('--scan-local', action='store_true', help='扫本机 Trae 日志与 state.vscdb')
-    ap.add_argument('--scan-remote', default='', metavar='mqtt:<topic>', help='走 MQTT 扫远端日志')
+    ap.add_argument('--scan-remote', default='', metavar='TOPIC', help='走 MQTT 扫远端日志（值=machines 的键）')
     ap.add_argument('--set', nargs=2, metavar=('UID', 'PHONE'), help='记录完整手机号到 remark.phone')
     ap.add_argument('--verify', action='store_true', help='重新查掩码并校验 remark.phone')
     ap.add_argument('--force', action='store_true', help='--set 时跳过掩码一致性检查')
@@ -312,10 +312,11 @@ def main():
     args = ap.parse_args()
 
     try:
-        accounts = trc.load_items(args.config)
+        cfg_all = trc.load_config(args.config)
     except Exception as e:
         print('❌ 读取配置失败: %s' % e)
         return 2
+    accounts, machines = cfg_all['accounts'], cfg_all['machines']
     online = not args.no_net
     changed = False
 
@@ -405,11 +406,17 @@ def main():
         return 0
 
     if args.scan_remote:
-        topic = trc.canon_host(args.scan_remote)
-        targets = [a for a in accounts if trc.canon_host(a.get('host')) == topic]
+        topic = args.scan_remote.strip()
+        if topic.startswith('mqtt:'):
+            topic = topic[5:]
+        if not topic:
+            print('❌ --scan-remote 需要 machines 的键（=MQTT topic）')
+            return 2
+        targets = [a for a in accounts if str(a.get('machine') or '').strip() == topic]
         if not targets:
-            print('❌ 没有 host=%s 的账号（可用: %s）'
-                  % (topic, ', '.join(sorted({trc.canon_host(a.get('host')) for a in accounts if a.get('host')}))))
+            print('❌ 没有 machine=%s 的账号（可用: %s）'
+                  % (topic, ', '.join(sorted({str(a.get('machine') or '').strip()
+                                              for a in accounts if a.get('machine')}) )))
             return 2
         masks = []
         for a in targets:
@@ -421,7 +428,12 @@ def main():
                     rem['phoneMasked'] = m
             if m:
                 masks.append(m)
-        cfg = next((a.get('mqtt') for a in targets if a.get('mqtt')), {}) or {}
+        machine_cfg = machines.get(topic) if isinstance(machines.get(topic), dict) else {}
+        cfg = dict(machine_cfg.get('mqtt') or {})
+        cfg['requestTopic'] = topic
+        if not cfg.get('privateKey'):
+            print('❌ machines.%s 没有配 mqtt.privateKey，无法远程扫描' % topic)
+            return 2
         print('══ 远端扫描 %s（%d 个掩码）══' % (topic, len(masks)))
         data = rpc_run(cfg, remote_scan_code(masks))
         print('  远端机器: %s' % data.get('host'))

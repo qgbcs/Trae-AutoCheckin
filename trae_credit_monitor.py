@@ -198,7 +198,8 @@ def device_proof(path, refresh_token, keys, client_id=None, platform_code='IDE_P
              'Signature': ec_sign(keys['privateKeyPem'], canonical.encode('utf-8'))}
     info = {'DeviceID': keys.get('deviceId') or '', 'MachineID': keys.get('machineId') or '',
             'PlatformCode': platform_code, 'DeviceType': 'PC',
-            'DeviceName': os.getenv('TRAE_DEVICE_NAME', '').strip() or platform.node() or 'PC',
+            'DeviceName': (keys.get('deviceName')
+                           or os.getenv('TRAE_DEVICE_NAME', '').strip() or platform.node() or 'PC'),
             'DeviceModel': os.getenv('TRAE_DEVICE_MODEL', '').strip(),
             'ClientVersion': IdeVersion, 'DevicePublicKey': keys['publicKeyPem'],
             'DeviceBrand': os.getenv('TRAE_DEVICE_BRAND', '').strip(), 'DeviceCPU': '',
@@ -371,19 +372,25 @@ def persist_local_json(uid, new_at, new_rt, seed_rt=''):
     try:
         with open(path, 'r', encoding='utf-8') as f:
             data = json.load(f)
-        items = data if isinstance(data, list) else [data]
+        v2 = isinstance(data, dict) and isinstance(data.get('accounts'), list)
+        items = data['accounts'] if v2 else (data if isinstance(data, list) else [data])
         for a in items:
             if not isinstance(a, dict):
                 continue
             fuid = str(a.get('uid') or '').strip()
-            hit = (uid and fuid == uid) or ((not uid) and seed_rt and a.get('refreshToken') == seed_rt)
+            node = a.get('credential') if v2 else a
+            if not isinstance(node, dict):
+                node = {}
+                if v2:
+                    a['credential'] = node
+            hit = (uid and fuid == uid) or ((not uid) and seed_rt and node.get('refreshToken') == seed_rt)
             if not hit:
                 continue
-            if a.get('accessToken') == new_at and a.get('refreshToken') == new_rt:
+            if node.get('accessToken') == new_at and node.get('refreshToken') == new_rt:
                 return
-            a['accessToken'] = new_at
+            node['accessToken'] = new_at
             if new_rt:
-                a['refreshToken'] = new_rt
+                node['refreshToken'] = new_rt
             tmp = path + '.tmp'
             with open(tmp, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -550,7 +557,8 @@ def bj():
 
 # ══════════════════ 账号选择 ══════════════════
 def _accounts_from_local_json():
-    """读取脚本同目录的 !trae.json；不存在或不可用返回 None。"""
+    """读取脚本同目录的 !trae.json；不存在或不可用返回 None。
+    兼容 v2：{"machines":{...},"accounts":[{uid,machine,credential,device,remark}]}。"""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '!trae.json')
     if not os.path.isfile(path):
         return None
@@ -561,9 +569,18 @@ def _accounts_from_local_json():
         print('⚠️  读取 !trae.json 失败: %s' % e)
         return None
     if isinstance(data, dict):
-        data = [data]
+        data = data['accounts'] if isinstance(data.get('accounts'), list) else [data]
     accounts = []
     for i, a in enumerate(data):
+        if not isinstance(a, dict):
+            continue
+        if isinstance(a.get('credential'), dict) or isinstance(a.get('device'), dict):
+            flat = dict(a)
+            flat.pop('credential', None)
+            flat.pop('device', None)
+            flat.update({k: v for k, v in (a.get('credential') or {}).items() if v})
+            flat.update({k: v for k, v in (a.get('device') or {}).items() if v})
+            a = flat
         rt = (a.get('refreshToken') or '').strip()
         if not rt:
             continue
@@ -578,7 +595,8 @@ def _accounts_from_local_json():
         keys = None
         if priv and pub and did:
             keys = {'deviceId': did, 'privateKeyPem': priv, 'publicKeyPem': pub,
-                    'machineId': (a.get('machineId') or '').strip()}
+                    'machineId': (a.get('machineId') or '').strip(),
+                    'deviceName': (a.get('deviceName') or '').strip()}
         accounts.append((idx, rt, did, label, keys, at, uid))
     if not accounts:
         print('⚠️  !trae.json 中无可用 refreshToken，回退到环境变量')
