@@ -132,15 +132,16 @@ def mask_key(v):
 
 
 def acct_name(a, fallback=''):
-    """统一展示名：remark.name；没有就显示 {uid:数字}。"""
+    """统一展示名：remark.name；没有就显示 {uid:数字}；remark 里有手机号则追加在用户名后。"""
     rem = a.get('remark') if isinstance(a.get('remark'), dict) else {}
     n = str(rem.get('name') or '').strip()
     if n:
-        return n
-    uid = str(a.get('uid') or '').strip()
-    if uid:
-        return '{uid:%s}' % uid
-    return fallback or '账号'
+        base = n
+    else:
+        uid = str(a.get('uid') or '').strip()
+        base = '{uid:%s}' % uid if uid else (fallback or '账号')
+    phone = str(rem.get('phone') or rem.get('phoneMasked') or '').strip()
+    return '%s %s' % (base, phone) if phone else base
 
 
 # ══════════════════ JWT ══════════════════

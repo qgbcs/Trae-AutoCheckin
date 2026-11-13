@@ -580,6 +580,7 @@ def _esc(s):
 def serve_until_callback(port, timeout, process):
     """监听回调；process(params) → ('probe',) 或 ('result', ok, title, lines)。"""
     state = {"done": False}
+    seen = set()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -593,6 +594,9 @@ def serve_until_callback(port, timeout, process):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "*")
+            # Chrome/Edge 的 Private Network Access：https 页面访问 127.0.0.1 前会发预检，
+            # 缺这个响应头时请求会被浏览器直接拦掉，官网页面就会一直停在「认证中」。
+            self.send_header("Access-Control-Allow-Private-Network", "true")
             self.send_header("Access-Control-Max-Age", "600")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
@@ -611,9 +615,41 @@ def serve_until_callback(port, timeout, process):
         def do_POST(self):
             self._handle()
 
+        def _read_body(self):
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except Exception:
+                n = 0
+            if n <= 0:
+                return ""
+            try:
+                return self.rfile.read(n).decode("utf-8", "replace")
+            except Exception:
+                return ""
+
         def _handle(self):
             query = self.path.split("?", 1)[1] if "?" in self.path else ""
             params = parse_query(query)
+            body = self._read_body()
+            if body:
+                ct = (self.headers.get("Content-Type") or "").lower()
+                if "json" in ct:
+                    try:
+                        data = json.loads(body)
+                        if isinstance(data, dict):
+                            params.update({str(k): str(v) for k, v in data.items()})
+                    except Exception:
+                        pass
+                else:
+                    params.update(parse_query(body))
+            # 只打印「首次出现的请求形状」和带凭据参数的回调，避免轮询刷屏
+            shape = (self.command, self.path.split("?", 1)[0], tuple(sorted(params)))
+            if shape not in seen or any(k in params for k in CRED_MARKERS):
+                seen.add(shape)
+                print("📥 收到请求: %s %s%s 参数=%s" %
+                      (self.command, self.path.split("?", 1)[0],
+                       (" body=%dB" % len(body)) if body else "",
+                       list(params.keys()) or "（无，探测）"))
             verdict = process(params)
             if verdict[0] == "probe":
                 self._send(200, "ok", "text/plain; charset=utf-8")
@@ -627,6 +663,7 @@ def serve_until_callback(port, timeout, process):
     except OSError as e:
         return "端口 %d 被占用（%s）。\n   多半是 Trae 客户端正在运行 —— 先退出客户端再试。" % (port, e)
     httpd.timeout = 1.0
+    print("👂 已监听 http://127.0.0.1:%d/authorize，官网的探测与回调都会打印在下面" % port)
     deadline = time.monotonic() + timeout
     try:
         while not state["done"] and time.monotonic() < deadline:
