@@ -21,7 +21,7 @@ Trae 账号手机号 · trae_phone.py
   python trae_phone.py                       # 列出账号：name / uid / 掩码 / remark.phone / 一致性
   python trae_phone.py --probe               # 逐项打印每个来源的原始结果（证据）
   python trae_phone.py --scan-local          # 扫本机 Trae 日志与 state.vscdb，找匹配掩码的号码
-  python trae_phone.py --scan-remote lenovo   # 走 MQTT 扫远端机器日志（值就是 machines 的键）
+  python trae_phone.py --scan-remote lenovo   # 走 MQTT 扫远端机器日志（值=机器名或通道 request_topic）
   python trae_phone.py --set <uid> 13800138000     # 记录全号；与掩码不一致会拒绝（--force 可强制）
   python trae_phone.py --verify              # 重新查一次掩码，校验 remark.phone
   python trae_phone.py --no-net              # 完全离线，只用 remark 里已有的掩码
@@ -226,30 +226,9 @@ print(json.dumps({"ok": True, "host": platform.node(), "roots": roots(),
 ''' % json.dumps([m for m in masks if m], ensure_ascii=False)
 
 
-def rpc_run(host_cfg, code, timeout=None):
-    repo = (host_cfg.get('repoPath') or os.environ.get('TRAE_MQTT_REPO') or '').strip()
-    if repo and os.path.isdir(repo) and repo not in sys.path:
-        sys.path.insert(0, repo)
-    from client import client_mqtt
-    topic = str(host_cfg.get('requestTopic') or '').strip()
-    key = host_cfg.get('privateKey')
-    if not topic or not key:
-        raise RuntimeError('mqtt.requestTopic / mqtt.privateKey 未配置')
-    kw = {}
-    reply = str(host_cfg.get('replyTopic') or '').strip()
-    if reply:
-        kw['reply_topic'] = reply
-    res = client_mqtt.rpc(code, request_topic=topic, timeout=float(timeout or host_cfg.get('timeout') or 20),
-                          k=key, mb=int(host_cfg.get('minBrokerCount') or 6), **kw)
-    if not res.get('ok'):
-        raise RuntimeError('RPC 失败: %s' % (res.get('stdout') or res)[:300])
-    lines = [x for x in (res.get('stdout') or '').splitlines() if x.strip()]
-    if not lines:
-        raise RuntimeError('远端没有输出')
-    data = json.loads(lines[-1])
-    if not data.get('ok'):
-        raise RuntimeError('远端扫描失败: %s' % data.get('error'))
-    return data
+def rpc_run(machine_cfg, code):
+    """按 machines.<键>.mqtt 的通道顺序执行远端代码，返回首个成功的 JSON。"""
+    return trc.rpc_call(machine_cfg, code)
 
 
 # ══════════════════ 展示 ══════════════════
@@ -303,7 +282,8 @@ def main():
     ap.add_argument('--config', default=CONFIG_FILE, help='配置文件（默认同目录 !trae.json）')
     ap.add_argument('--probe', action='store_true', help='逐项打印每个来源的原始结果（证据）')
     ap.add_argument('--scan-local', action='store_true', help='扫本机 Trae 日志与 state.vscdb')
-    ap.add_argument('--scan-remote', default='', metavar='TOPIC', help='走 MQTT 扫远端日志（值=machines 的键）')
+    ap.add_argument('--scan-remote', default='', metavar='MACHINE',
+                    help='走 MQTT 扫远端日志（值=机器名，或该机器 mqtt 通道的 request_topic）')
     ap.add_argument('--set', nargs=2, metavar=('UID', 'PHONE'), help='记录完整手机号到 remark.phone')
     ap.add_argument('--verify', action='store_true', help='重新查掩码并校验 remark.phone')
     ap.add_argument('--force', action='store_true', help='--set 时跳过掩码一致性检查')
@@ -406,11 +386,16 @@ def main():
         return 0
 
     if args.scan_remote:
-        topic = args.scan_remote.strip()
-        if topic.startswith('mqtt:'):
-            topic = topic[5:]
+        want = args.scan_remote.strip()
+        if want.startswith('mqtt:'):
+            want = want[5:]
+        if not want:
+            print('❌ --scan-remote 需要机器名或通道 request_topic')
+            return 2
+        topic = trc.find_machine(machines, want)
         if not topic:
-            print('❌ --scan-remote 需要 machines 的键（=MQTT topic）')
+            print('❌ 未匹配到机器 %s（可用: %s）'
+                  % (want, ', '.join(sorted(machines))))
             return 2
         targets = [a for a in accounts if str(a.get('machine') or '').strip() == topic]
         if not targets:
@@ -428,14 +413,12 @@ def main():
                     rem['phoneMasked'] = m
             if m:
                 masks.append(m)
-        machine_cfg = machines.get(topic) if isinstance(machines.get(topic), dict) else {}
-        cfg = dict(machine_cfg.get('mqtt') or {})
-        cfg['requestTopic'] = topic
-        if not cfg.get('privateKey'):
-            print('❌ machines.%s 没有配 mqtt.privateKey，无法远程扫描' % topic)
+        machine_cfg = machines.get(topic) or {}
+        if not trc.mqtt_channels(machine_cfg):
+            print('❌ machines.%s 没有配 mqtt 通道，无法远程扫描' % topic)
             return 2
         print('══ 远端扫描 %s（%d 个掩码）══' % (topic, len(masks)))
-        data = rpc_run(cfg, remote_scan_code(masks))
+        data = rpc_run(machine_cfg, remote_scan_code(masks))
         print('  远端机器: %s' % data.get('host'))
         print('  扫描目录: %s' % ', '.join(data.get('roots') or []))
         hits = data.get('hits') or []

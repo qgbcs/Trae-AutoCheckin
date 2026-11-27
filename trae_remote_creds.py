@@ -28,26 +28,26 @@ accessToken / refreshToken / 设备私钥，并合并写回同目录 !trae.json�
   python trae_remote_creds.py --list             # 查看 machines 与账号对应关系
   python trae_remote_creds.py --userinfo         # 只补全 remark（掩码手机号/注册时间等）
 
-配置结构（v2，键就是 MQTT topic）：
+配置结构（v3，machines 键=机器名，mqtt=通道列表）：
   {
-    "version": 2,
+    "version": 3,
     "machines": {
-      "<topic>": {                        # 键即该机器的唯一 MQTT topic / 机器别名
+      "lenovo": {                         # 键是稳定机器名，accounts[].machine 引用它
         "hostname": "<机器名>",            # 运行时身份判定用（machineId 优先）
         "machineId": "<telemetry.machineId>",
         "storagePath": "<可选：storage.json 绝对路径>",
-        "mqtt": {                         # 只有需要远程抓取时才写
-          "privateKey": "<私钥或整数表达式>",
-          "minBrokerCount": 6,
-          "timeout": 20,
-          "repoPath": "<multi_mqtt 仓库路径>"
-        }
+        "repoPath": "<可选：multi_mqtt 仓库路径>",   # 也可用环境变量 TRAE_MQTT_REPO
+        "mqtt": [                         # 只有需要远程抓取时才写；顺序即优先级
+          {"request_topic": "<真实 MQTT topic>", "k": "<私钥或整数表达式>",
+           "mb": 6, "timeout": 20},
+          {"request_topic": "<备用 topic>", "k": "<同上>", "mb": 6, "timeout": 20}
+        ]
       }
     },
     "accounts": [
       {
         "uid": "<账号 uid>",
-        "machine": "<topic>",             # 归属机器，必须是 machines 里存在的键
+        "machine": "<机器名>",             # 归属机器，必须是 machines 里存在的键
         "credential": {"accessToken": "…", "refreshToken": "…"},
         "device": {
           "deviceId": "<设备号>",
@@ -70,13 +70,23 @@ accessToken / refreshToken / 设备私钥，并合并写回同目录 !trae.json�
   }
 
 字段约定：
-  - machines 的键就是这台机器的 MQTT topic（唯一）；本机归属按 machineId 优先、hostname 其次自动判定，
-    所以配置里不再写 host=local 这类相对值，local 只在运行时出现。
+  - machines 的键是机器名，不再强制等于 MQTT topic；accounts[].machine 只引用它。
+  - mqtt 是通道列表，每一项直接作为 client_mqtt.rpc(code, **channel) 的关键字参数；
+    键名必须来自 client_mqtt 的 alias_* 定义，例如
+      request_topic / reply_topic / k(或 private_key) / mb(或 min_broker_count) /
+      timeout / a / ts / badd
+    不要另造 requestTopic / minBrokerCount / privateKey 这类新名字。
+  - 通道按顺序回退：超时、异常、ok=False、输出不是 JSON 都会试下一个；
+    任何一个 ok=True 就返回。远端执行代码是只读的，重试安全。
+  - 空字符串等于未配置：reply_topic=""、k="" 会在调用前被丢弃；
+    显式传空 reply_topic 会让 client_mqtt 订阅空 topic 而失败。
+  - 通道里出现 alias 之外的键会直接报错，避免拼写错误被 rpc(**ka) 静默忽略。
+  - 未写 request_topic 时回退为 machines 的键，兼容老配置。
+  - rpc.json 的 request_topic_map 是服务端路由别名，不参与客户端发布，不要直接拿来当 request_topic。
   - 本机与远端同时可用时优先本机：本机直接读 storage.json，不需要走 MQTT。
-  - 账号里不再有 host/mqtt 字段：用哪条通道抓、走哪个 topic，全部由 machine → machines 表达。
   - remark 是自由注释区，所有脚本都不读取、不影响运行；可以放 name / phoneMasked / 备注 / tags。
   - remark 里的时间统一为北京时间 YYYY-MM-DD HH:MM:SS（ISO8601 会自动转换）。
-  - 旧版数组（账号自带 host/mqtt）在读取时会自动迁移成 v2 结构，无需手工转换。
+  - 旧版数组（账号自带 host/mqtt）在读取时会自动迁移成当前结构，无需手工转换。
 
 实测结论（补充说明）：
   - code=10101 不等于 refreshToken 过期。补上签发机器的 DeviceProof 后，
@@ -410,46 +420,129 @@ else:
 ''' % override
 
 
-def rpc_fetch(host_cfg, storage_path=''):
-    repo = (host_cfg.get('repoPath') or os.environ.get('TRAE_MQTT_REPO') or '').strip()
+# ══════════════════ MQTT 通道 ══════════════════
+_RPC_ALIAS_ATTRS = ('alias_code', 'alias_request_topic', 'alias_reply_topic', 'alias_private_key',
+                    'alias_allow_no_pub', 'alias_timeout', 'alias_timestamp_ms',
+                    'alias_min_broker_count', 'alias_broker_add')
+
+
+def mqtt_channels(machine_cfg):
+    """machines.<键>.mqtt → 通道字典列表；空值丢弃，dict 旧形态按单通道处理。"""
+    raw = (machine_cfg or {}).get('mqtt') or []
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for ch in raw:
+        if not isinstance(ch, dict):
+            continue
+        ch = {k: v for k, v in ch.items() if v not in (None, '', [], {})}
+        if ch:
+            out.append(ch)
+    return out
+
+
+def find_machine(machines, want):
+    """按 machines 键或任一通道的 request_topic 定位机器键。"""
+    want = str(want or '').strip()
+    if not want:
+        return ''
+    if want in (machines or {}):
+        return want
+    for key, m in (machines or {}).items():
+        for ch in mqtt_channels(m):
+            if want in (ch.get('request_topic'), ch.get('topic'), ch.get('t'), ch.get('q')):
+                return key
+    return ''
+
+
+def _rpc_aliases(cm):
+    """client_mqtt 的 alias_* 并集：通道里只允许这些键名。"""
+    return {a for attr in _RPC_ALIAS_ATTRS for a in (getattr(cm, attr, ()) or ())}
+
+
+def _alias_value(kw, aliases, default=None):
+    for name in aliases:
+        if kw.get(name) not in (None, ''):
+            return kw[name]
+    return default
+
+
+def _channel_kwargs(cm, channel, idx):
+    allowed = _rpc_aliases(cm)
+    bad = [k for k in channel if k not in allowed]
+    if bad:
+        raise RuntimeError('mqtt 通道 #%d 含未知键 %s；只允许 client_mqtt 别名'
+                           '（request_topic / reply_topic / k / mb / timeout 等）'
+                           % (idx, ', '.join(bad)))
+    kw = {k: v for k, v in channel.items() if v not in (None, '', [], {})}
+    if not any(k in kw for k in cm.alias_request_topic):
+        raise RuntimeError('mqtt 通道 #%d 缺少 request_topic' % idx)
+    if not any(k in kw for k in cm.alias_private_key):
+        raise RuntimeError('mqtt 通道 #%d 缺少私钥（k / private_key）' % idx)
+    kw.setdefault('min_broker_count', 6)
+    return kw
+
+
+def rpc_call(machine_cfg, code):
+    """按 machines.<键>.mqtt 的通道顺序执行 code，返回首个成功响应里的 JSON。"""
+    repo = (machine_cfg.get('repoPath') or os.environ.get('TRAE_MQTT_REPO') or '').strip()
     if repo and os.path.isdir(repo) and repo not in sys.path:
         sys.path.insert(0, repo)
     try:
         from client import client_mqtt
     except Exception as e:
-        raise RuntimeError('导入 client_mqtt 失败（检查 mqtt.repoPath）: %s' % e)
-    topic = str(host_cfg.get('requestTopic') or '').strip()
-    key = host_cfg.get('privateKey')
-    if not topic or not key:
-        raise RuntimeError('mqtt.requestTopic / mqtt.privateKey 未配置')
-    timeout = float(host_cfg.get('timeout') or 20)
-    mb = int(host_cfg.get('minBrokerCount') or 6)
-    reply = str(host_cfg.get('replyTopic') or '').strip()
-    kw = {}
-    if reply:
-        kw['reply_topic'] = reply
-    log('  → MQTT RPC: topic=%s key=%s mb=%d timeout=%.0fs' % (topic, mask_key(key), mb, timeout))
-    t0 = time.time()
-    res = client_mqtt.rpc(remote_code(storage_path), request_topic=topic, timeout=timeout,
-                          k=key, mb=mb, **kw)
-    cost = (time.time() - t0) * 1000
-    log('  ← RPC 返回: ok=%s latency_ms=%s wall_ms=%.0f broker=%s server_time=%s'
-        % (res.get('ok'), res.get('latency_ms'), cost, res.get('server_from'), res.get('server_time')))
-    if not res.get('ok'):
-        raise RuntimeError('RPC 执行失败: %s' % (res.get('stdout') or res)[:300])
-    raw = (res.get('stdout') or '').strip()
-    lines = [x for x in raw.splitlines() if x.strip()]
-    if not lines:
-        raise RuntimeError('远端没有输出')
-    try:
-        data = json.loads(lines[-1])
-    except Exception:
-        raise RuntimeError('远端输出不是 JSON: %s' % raw[:200])
-    if not data.get('ok'):
-        raise RuntimeError('远端读取失败: %s' % data.get('error'))
-    data['_rpc'] = {'req_id': res.get('req_id'), 'latency_ms': res.get('latency_ms'),
-                    'broker': res.get('client_from'), 'reply_from': res.get('server_from')}
-    return data
+        raise RuntimeError('导入 client_mqtt 失败（检查 machines.<键>.repoPath）: %s' % e)
+    channels = mqtt_channels(machine_cfg)
+    if not channels:
+        raise RuntimeError('machines.<键>.mqtt 没有可用通道')
+    errors = []
+    for idx, channel in enumerate(channels, 1):
+        kw = _channel_kwargs(client_mqtt, channel, idx)
+        log('  → MQTT RPC #%d: topic=%s key=%s mb=%s timeout=%s'
+            % (idx, _alias_value(kw, ('request_topic', 'topic', 't', 'q'), '-'),
+               mask_key(_alias_value(kw, client_mqtt.alias_private_key, '')),
+               _alias_value(kw, client_mqtt.alias_min_broker_count, 6),
+               _alias_value(kw, client_mqtt.alias_timeout, 20)))
+        t0 = time.time()
+        try:
+            res = client_mqtt.rpc(code, **kw)
+        except Exception as e:
+            errors.append('#%d %s' % (idx, e))
+            log('  ✗ 通道 #%d 异常: %s' % (idx, e))
+            continue
+        cost = (time.time() - t0) * 1000
+        log('  ← RPC #%d 返回: ok=%s latency_ms=%s wall_ms=%.0f broker=%s server_time=%s'
+            % (idx, res.get('ok'), res.get('latency_ms'), cost,
+               res.get('server_from'), res.get('server_time')))
+        if not res.get('ok'):
+            errors.append('#%d %s' % (idx, (res.get('stdout') or res)))
+            continue
+        raw = (res.get('stdout') or '').strip()
+        lines = [x for x in raw.splitlines() if x.strip()]
+        if not lines:
+            errors.append('#%d 远端没有输出' % idx)
+            continue
+        try:
+            data = json.loads(lines[-1])
+        except Exception:
+            errors.append('#%d 远端输出不是 JSON: %s' % (idx, raw[:200]))
+            continue
+        if not data.get('ok'):
+            errors.append('#%d 远端读取失败: %s' % (idx, data.get('error')))
+            continue
+        data['_rpc'] = {'req_id': res.get('req_id'), 'latency_ms': res.get('latency_ms'),
+                        'broker': res.get('client_from'), 'reply_from': res.get('server_from'),
+                        'channel': idx,
+                        'request_topic': _alias_value(kw, ('request_topic', 'topic', 't', 'q'), '-')}
+        return data
+    raise RuntimeError('所有 mqtt 通道均失败（共 %d 个）: %s'
+                       % (len(channels), ' | '.join(errors)))
+
+
+def rpc_fetch(machine_cfg, storage_path=''):
+    return rpc_call(machine_cfg, remote_code(storage_path))
 
 
 # ══════════════════ 本机读取（不联网） ══════════════════
@@ -527,7 +620,7 @@ def migrate_account(a):
     return a
 
 
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
 CRED_KEYS = ('accessToken', 'refreshToken')
 DEV_KEYS = ('deviceId', 'deviceKeyPem', 'devicePubPem', 'machineId', 'deviceName')
 
@@ -562,7 +655,7 @@ def _to_v2(a):
 
 
 def _migrate_v1(data):
-    """旧数组 → v2：host=mqtt:<topic> 归到该 topic；host=local 按 hostName 归组。"""
+    """旧数组 → 当前结构：host=mqtt:<topic> 归到该 topic；host=local 按 hostName 归组。"""
     items = data if isinstance(data, list) else [data]
     machines, accounts = {}, []
     for raw in items:
@@ -576,7 +669,9 @@ def _migrate_v1(data):
         m = machines.setdefault(key, {'hostname': hn, 'machineId': a.get('machineId') or ''})
         cfg = a.get('mqtt') or {}
         if cfg and not m.get('mqtt'):
-            m['mqtt'] = {k: v for k, v in cfg.items() if k != 'requestTopic'}
+            ch = {k: v for k, v in cfg.items() if k != 'requestTopic'}
+            ch.setdefault('request_topic', key)
+            m['mqtt'] = [ch]
         flat = {k: v for k, v in a.items() if k not in ('host', 'mqtt')}
         flat['machine'] = key
         # 旧配置没有 deviceName：用抓取时的 hostName 固定下来，避免跨机续期取到本机名
@@ -587,20 +682,19 @@ def _migrate_v1(data):
 
 
 def _attach_machines(cfg):
-    """把 machines[..].mqtt 挂到扁平账号上：requestTopic 由键补全，兼容旧调用方。"""
+    """把 machines[..].mqtt 通道列表挂到扁平账号上，兼容旧调用方。"""
     for a in cfg['accounts']:
         key = str(a.get('machine') or '').strip()
         m = cfg['machines'].get(key) or {}
-        mqtt = dict(m.get('mqtt') or {})
-        if mqtt:
-            mqtt['requestTopic'] = key
-            a['mqtt'] = mqtt
+        channels = mqtt_channels(m) if isinstance(m, dict) else []
+        if channels:
+            a['mqtt'] = channels
         a['machine'] = key
     return cfg
 
 
 def load_config(path):
-    """读 v2（或旧数组并迁移）→ {version, machines, accounts(扁平)}。"""
+    """读 v3（或旧数组并迁移）→ {version, machines, accounts(扁平)}。"""
     with open(path, 'r', encoding='utf-8') as fh:
         data = json.load(fh)
     if isinstance(data, dict) and isinstance(data.get('accounts'), list):
@@ -617,7 +711,7 @@ def load_items(path):
 
 
 def save_items(path, items):
-    """按 v2 写回：machines 原样保留，accounts 由扁平条目重建。"""
+    """按 v3 写回：machines 原样保留，accounts 由扁平条目重建。"""
     try:
         machines = load_config(path).get('machines') or {}
     except Exception:
@@ -631,9 +725,9 @@ def save_items(path, items):
 
 
 def mqtt_topics(machines):
-    """可远程抓取的机器：键=topic，且配了 mqtt。"""
+    """可远程抓取的机器键：该机器至少配了一个 mqtt 通道。"""
     return [t for t, m in (machines or {}).items()
-            if isinstance(m, dict) and m.get('mqtt')]
+            if isinstance(m, dict) and mqtt_channels(m)]
 
 
 def find_account(items, uid, machine=''):
@@ -651,7 +745,7 @@ def find_account(items, uid, machine=''):
 
 
 def machine_of(identity, machines, fallback=''):
-    """按 machineId / hostname 定位 machines 的键（键=MQTT topic）。"""
+    """按 machineId / hostname 定位 machines 的机器键（键=机器名，不再是 MQTT topic）。"""
     identity = identity or {}
     mid = str(identity.get('machineId') or '').strip()
     hn = str(identity.get('host') or identity.get('hostname') or '').strip()
@@ -666,7 +760,7 @@ def machine_of(identity, machines, fallback=''):
 
 
 # ══════════════════ 合并 ══════════════════
-def merge_account(item, remote, account_json, device_json, host_cfg, local=False, machine=''):
+def merge_account(item, remote, account_json, device_json, machine_cfg, local=False, machine=''):
     """把读取结果合并进配置项，返回变更字段列表。"""
     changes = []
     now = int(time.time())
@@ -832,13 +926,11 @@ def force_refresh(item):
 # ══════════════════ 主流程 ══════════════════
 def run_one(topic, machines, items, args):
     log('─' * 58)
-    log('▶ 目标通道: %s' % topic)
+    log('▶ 目标机器: %s' % topic)
     machine_cfg = machines.get(topic) or {}
-    host_cfg = dict(machine_cfg.get('mqtt') or {})
-    host_cfg['requestTopic'] = topic
     storage_path = str(machine_cfg.get('storagePath') or '').strip()
     log('① 远端定位 storage.json%s' % ('（使用配置路径）' if storage_path else '（自动探测 Trae CN / SOLO）'))
-    remote = rpc_fetch(host_cfg, storage_path)
+    remote = rpc_fetch(machine_cfg, storage_path)
     log('② 远端环境: host=%s os=%s %s storage=%s mtime=%s'
         % (remote.get('host'), remote.get('os'), remote.get('osver'),
            remote.get('storage'), fmt_ts(remote.get('mtime'))))
@@ -873,7 +965,7 @@ def run_one(topic, machines, items, args):
     else:
         log('⑤ 配置中命中账号: %s' % acct_name(item, '(空)'))
     changes, uid, at, rt, did, note = merge_account(
-        item, remote, account_json, device_json, host_cfg, local=False,
+        item, remote, account_json, device_json, machine_cfg, local=False,
         machine=machine_of(remote, machines, topic) or topic)
     log('⑥ 合并字段: %s' % (', '.join(changes) if changes else '无变化（已是最新）'))
     if note:
@@ -916,7 +1008,7 @@ def run_one(topic, machines, items, args):
 def run_local(items, machines, args):
     """本机 Trae 已登录时，直接读 storage.json（零网络、零 MQTT）。
 
-    本机归属哪台机器：按 machineId 优先、hostname 其次去 machines 里找键（键=MQTT topic）。
+    本机归属哪台机器：按 machineId 优先、hostname 其次去 machines 里找机器键。
     """
     log('─' * 58)
     log('▶ 本机 storage.json（不联网）')
@@ -927,7 +1019,7 @@ def run_local(items, machines, args):
     key = machine_of(blob, machines)
     if not key:
         raise RuntimeError('!trae.json 的 machines 里没有本机（machineId=%s hostname=%s 都不匹配）；'
-                           '请加一条 machines 项，键就是该机器的 MQTT topic'
+                           '请加一条 machines 项，键是机器名，MQTT topic 写在 mqtt 通道里'
                            % ((blob.get('machineId') or '-')[:16] + '…', blob.get('host') or '-'))
     log('   本机归属 machines 键: %s' % key)
     if not blob.get('cloudide') or not blob.get('device'):
@@ -992,7 +1084,8 @@ def main():
     ap = argparse.ArgumentParser(description='通过 MQTT RPC 抓取远端 Trae 登录凭据并合并到 !trae.json')
     ap.add_argument('--config', default=CONFIG_FILE, help='配置文件（默认同目录 !trae.json）')
     ap.add_argument('--host', action='append', default=[],
-                    help='只处理指定通道：mqtt:<topic> 或 local（可重复/逗号分隔；裸 topic 自动补 mqtt:）')
+                    help='只处理指定机器：机器名 / 通道 request_topic / local'
+                         '（可重复或逗号分隔；可加 mqtt: 前缀）')
     ap.add_argument('--dry-run', action='store_true', help='只解析，不写回配置')
     ap.add_argument('--verify', action='store_true', help='写回后查一次积分接口验证 token')
     ap.add_argument('--refresh', action='store_true', help='抓完后用设备证明强制续期一次')
@@ -1015,14 +1108,28 @@ def main():
     topics = mqtt_topics(machines)
     if args.list:
         print('配置文件: %s（version=%s）' % (args.config, cfg.get('version')))
-        print('machines（键=MQTT topic）:')
+        print('machines（键=机器名，mqtt=通道列表）:')
         for k, m in machines.items():
             if not isinstance(m, dict):
                 continue
-            mq = m.get('mqtt') if isinstance(m.get('mqtt'), dict) else None
-            print('  - %s: hostname=%s machineId=%s mqtt=%s'
+            chs = mqtt_channels(m)
+            if not chs:
+                print('  - %s: hostname=%s machineId=%s mqtt=off'
+                      % (k, m.get('hostname') or '-', m.get('machineId') or '-'))
+                continue
+            desc = []
+            for i, ch in enumerate(chs, 1):
+                desc.append('#%d topic=%s key=%s mb=%s timeout=%s'
+                            % (i,
+                               ch.get('request_topic') or ch.get('topic') or ch.get('t')
+                               or ch.get('q') or k,
+                               mask_key(ch.get('k') or ch.get('private_key')
+                                        or ch.get('privateKey') or ch.get('key') or ''),
+                               ch.get('mb') or ch.get('min_broker_count') or ch.get('min') or 6,
+                               ch.get('timeout') or ch.get('to') or ch.get('time') or 20))
+            print('  - %s: hostname=%s machineId=%s mqtt=on(%d 通道) %s'
                   % (k, m.get('hostname') or '-', m.get('machineId') or '-',
-                     'on(privateKey=%s)' % mask_key(mq.get('privateKey')) if mq else 'off'))
+                     len(chs), '；'.join(desc)))
         if not machines:
             print('  (无)')
         print('accounts:')
@@ -1057,15 +1164,24 @@ def main():
     if args.userinfo and not args.host:
         return enrich_all(items, args)
     if not topics:
-        print('❌ !trae.json 的 machines 里没有配 mqtt 的机器。')
-        print('   请在 machines.<topic>.mqtt 里写 privateKey/minBrokerCount（密钥不要写进代码），')
-        print('   键就是该机器的 MQTT topic。')
+        print('❌ !trae.json 的 machines 里没有配 mqtt 通道的机器。')
+        print('   请在 machines.<机器名>.mqtt 里写通道列表，例如：')
+        print('   "mqtt": [{"request_topic": "<真实 topic>", "k": "<私钥>", "mb": 6, "timeout": 20}]')
+        print('   键名用 client_mqtt 别名（request_topic / reply_topic / k / mb / timeout），')
+        print('   repoPath 放在 machine 层级；不要写 privateKey / minBrokerCount 这类旧名字。')
         return 2
 
-    targets = [t for t in topics if not want or t in want]
-    if want and not targets:
-        print('❌ 未匹配到机器: %s（可用: %s）' % (','.join(want), ','.join(topics)))
-        return 2
+    if want:
+        resolved = [find_machine(machines, w) for w in want]
+        missing = [w for w, k in zip(want, resolved) if not k]
+        if missing:
+            print('⚠️ 未匹配到: %s' % ','.join(missing))
+        if not any(resolved):
+            print('❌ 未匹配到机器: %s（可用: %s）' % (','.join(want), ','.join(topics)))
+            return 2
+        targets = [t for t in topics if t in resolved]
+    else:
+        targets = list(topics)
 
     log('══ Trae 远端凭据抓取 ══')
     log('配置: %s（%d 个账号，%d 个可远程的 machine）' % (args.config, len(items), len(targets)))

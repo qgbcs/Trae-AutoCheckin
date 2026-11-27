@@ -11,7 +11,7 @@ Trae AutoCheckin · Trae 每日自动签到（抗 9074 限流版）
   QYWX_TOKEN / WECHAT_WEBHOOK / PLUSPLUS_TOKEN 等推送配置不受影响
 """
 
-import base64, glob, hashlib, json, os, platform, random, re, sys, time, urllib.request, urllib.error
+import base64, calendar, glob, hashlib, json, os, platform, random, re, sys, time, urllib.request, urllib.error
 
 UgHost = 'https://api.trae.cn'
 OAuthHost = 'https://api.trae.com.cn'
@@ -41,9 +41,6 @@ PRINT_REQ = '--print_req' in sys.argv
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCAL_ACCOUNTS_FILE = os.path.join(HERE, '!trae.json')
-DEVICE_ID_FILE = os.path.join(HERE, '.trae_device_ids.json')
-STATE_FILE = os.path.join(HERE, '.trae_checkin_state.json')
-TOKEN_CACHE_FILE = os.path.join(HERE, '.trae_token_cache.json')
 
 
 # ══════════════════ tc 解密 ══════════════════
@@ -156,37 +153,168 @@ def load_from_storage(storage_path):
     return json.loads(decrypt_storage_value(enc)), dc_device_id(storage)
 
 
-# ══════════════════ 缓存文件 ══════════════════
-def _cache_path():
-    p = os.environ.get('TRAE_TOKEN_CACHE', '').strip()
-    if p:
-        return p
-    for cand in ('/ql/data/config/.trae_token_cache.json', TOKEN_CACHE_FILE):
-        d = os.path.dirname(cand)
-        if d and os.path.isdir(d):
-            return cand
-    return TOKEN_CACHE_FILE
-
-
-def load_cache():
+# ══════════════════ !trae.json 唯一状态文件 ══════════════════
+# 所有旁路状态（token 缓存 / 当日签到 / 设备号）都写进 !trae.json：
+# token → credential + remark.tokenExpiresAt/tokenUpdatedAt
+# 签到 → remark.checkinDate/checkinStatus/checkinCredits/checkinExpire/checkinAt
+# 冷却 → remark.checkinCooldown；稳定设备号 → device.deviceId 或 remark.deviceId
+def _read_local_json():
+    """读 !trae.json，返回 (data, items)；文件缺失/损坏/结构不认识时返回 (None, [])。"""
     try:
-        with open(_cache_path(), 'r', encoding='utf-8') as fh:
-            d = json.load(fh)
-        return d if isinstance(d, dict) else {}
+        with open(LOCAL_ACCOUNTS_FILE, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
     except Exception:
-        return {}
+        return None, []
+    if isinstance(data, dict):
+        items = data.get('accounts')
+        if isinstance(items, list):
+            return data, items
+        return data, [data]
+    if isinstance(data, list):
+        return data, data
+    return None, []
+
+
+def _remark_of(a, create=False):
+    rem = a.get('remark')
+    if isinstance(rem, dict):
+        return rem
+    if create:
+        rem = {}
+        a['remark'] = rem
+        return rem
+    return {}
+
+
+def _find_item(items, key):
+    key = str(key or '').strip()
+    if not key:
+        return None
+    for a in items:
+        if not isinstance(a, dict):
+            continue
+        if str(a.get('uid') or '').strip() == key:
+            return a
+        rem = a.get('remark') if isinstance(a.get('remark'), dict) else {}
+        if str(rem.get('name') or '').strip() == key:
+            return a
+    return None
+
+
+def _update_local_json(key, mutate):
+    """按 uid 定位账号 → 就地修改 → tmp+os.replace 原子写回；任何异常只降级。"""
+    data, items = _read_local_json()
+    if data is None:
+        print('⚠️  [!trae.json] 不可读，本次状态不回写', file=sys.stderr)
+        return False
+    v2 = isinstance(data, dict) and isinstance(data.get('accounts'), list)
+    a = _find_item(items, key)
+    if a is None:
+        print('⚠️  [!trae.json] 未找到账号 %s，本次状态不回写' % key, file=sys.stderr)
+        return False
+    try:
+        mutate(a, v2)
+        tmp = LOCAL_ACCOUNTS_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, LOCAL_ACCOUNTS_FILE)
+        return True
+    except Exception as e:
+        print('⚠️  [!trae.json] 写入失败: %s' % e, file=sys.stderr)
+        return False
+
+
+def _bj_text(ts):
+    """epoch 秒 → 北京时间 YYYY-MM-DD HH:MM:SS（与 remark.tokenExpiresAt 同格式）。"""
+    try:
+        return time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(int(ts) + 8 * 3600))
+    except Exception:
+        return ''
+
+
+def _bj_epoch(text):
+    """北京时间 YYYY-MM-DD HH:MM:SS → epoch 秒；解析不了返回 0。"""
+    try:
+        return int(calendar.timegm(time.strptime(str(text), '%Y-%m-%d %H:%M:%S'))) - 8 * 3600
+    except Exception:
+        return 0
+
+
+# ── token 缓存视图（实际数据就在 accounts[].credential） ──
+def load_cache():
+    data, items = _read_local_json()
+    cache = {}
+    for a in items:
+        if not isinstance(a, dict):
+            continue
+        uid = str(a.get('uid') or '').strip()
+        if not uid:
+            continue
+        cred = a.get('credential') if isinstance(a.get('credential'), dict) else a
+        rem = a.get('remark') if isinstance(a.get('remark'), dict) else {}
+        at = str(cred.get('accessToken') or '')
+        rt = str(cred.get('refreshToken') or '')
+        if not (at and rt):
+            continue
+        try:
+            upd = int(rem.get('tokenUpdatedAt') or 0)
+        except Exception:
+            upd = 0
+        cache[uid] = {'accessToken': at, 'refreshToken': rt,
+                      'expiresAt': _jwt_exp(at) or _bj_epoch(rem.get('tokenExpiresAt')),
+                      'updatedAt': upd}
+    return cache
 
 
 def save_cache(cache):
+    """把 token 写回 !trae.json（只动 credential 与 remark 的时间戳）。"""
+    if not isinstance(cache, dict) or not cache:
+        return
+    data, items = _read_local_json()
+    if data is None:
+        print('⚠️  [缓存] !trae.json 不可读，token 仅本次运行有效', file=sys.stderr)
+        return
+    v2 = isinstance(data, dict) and isinstance(data.get('accounts'), list)
+    changed = False
+    for a in items:
+        if not isinstance(a, dict):
+            continue
+        uid = str(a.get('uid') or '').strip()
+        rec = cache.get(uid) if uid else None
+        if not isinstance(rec, dict) or not rec.get('accessToken'):
+            continue
+        node = a.get('credential') if v2 else a
+        if not isinstance(node, dict):
+            if not v2:
+                continue
+            node = {}
+            a['credential'] = node
+        at = str(rec['accessToken'])
+        rt = str(rec.get('refreshToken') or '')
+        if node.get('accessToken') != at:
+            node['accessToken'] = at
+            changed = True
+        if rt and node.get('refreshToken') != rt:
+            node['refreshToken'] = rt
+            changed = True
+        rem = _remark_of(a, create=True)
+        exp = int(rec.get('expiresAt') or 0)
+        if exp:
+            txt = _bj_text(exp)
+            if txt and rem.get('tokenExpiresAt') != txt:
+                rem['tokenExpiresAt'] = txt
+                changed = True
+        upd = int(rec.get('updatedAt') or 0)
+        if upd and rem.get('tokenUpdatedAt') != upd:
+            rem['tokenUpdatedAt'] = upd
+            changed = True
+    if not changed:
+        return
     try:
-        path = _cache_path()
-        d = os.path.dirname(path)
-        if d and not os.path.isdir(d):
-            os.makedirs(d, exist_ok=True)
-        tmp = path + '.tmp'
+        tmp = LOCAL_ACCOUNTS_FILE + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as fh:
-            json.dump(cache, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, LOCAL_ACCOUNTS_FILE)
     except Exception as e:
         print('⚠️  [缓存] 写入失败:', e)
 
@@ -227,10 +355,11 @@ def apply_cache(accounts, cache=None):
                 break
         if rec and rec.get('accessToken'):
             if int(rec.get('expiresAt') or 0) >= _jwt_exp(a.get('accessToken') or ''):
-                a['accessToken'] = rec['accessToken']
-                if rec.get('refreshToken'):
+                if a.get('accessToken') != rec['accessToken']:
+                    a['accessToken'] = rec['accessToken']
+                    hit += 1
+                if rec.get('refreshToken') and a.get('refreshToken') != rec['refreshToken']:
                     a['refreshToken'] = rec['refreshToken']
-                hit += 1
     if hit:
         print('🔁 [缓存] 已用上次续期的 token 覆盖 %d 个账号' % hit)
     return accounts
@@ -263,26 +392,39 @@ def acct_name(a, fallback=''):
 
 
 def load_state():
-    try:
-        with open(STATE_FILE, 'r', encoding='utf-8') as fh:
-            st = json.load(fh)
-    except Exception:
-        st = {}
-    if st.get('date') != today_str():
-        st = {'date': today_str(), 'done': {}, 'cooldown': {}}
-    st.setdefault('done', {})
-    st.setdefault('cooldown', {})
+    """当日进度全部来自 !trae.json 各账号的 remark。"""
+    st = {'date': today_str(), 'done': {}, 'cooldown': {}}
+    _, items = _read_local_json()
+    for a in items:
+        if not isinstance(a, dict):
+            continue
+        key = str(a.get('uid') or '').strip()
+        rem = a.get('remark') if isinstance(a.get('remark'), dict) else {}
+        if not key:
+            continue
+        if str(rem.get('checkinDate') or '') == st['date'] and rem.get('checkinStatus'):
+            st['done'][key] = {'status': rem.get('checkinStatus'),
+                               'credits': rem.get('checkinCredits', '-'),
+                               'expire': rem.get('checkinExpire'),
+                               'at': rem.get('checkinAt', '-')}
+        cd = rem.get('checkinCooldown')
+        if isinstance(cd, str) and cd:
+            st['cooldown'][key] = cd
     return st
 
 
 def mark_done(key, info):
-    st = load_state()
-    st['done'][str(key)] = info
-    try:
-        with open(STATE_FILE, 'w', encoding='utf-8') as fh:
-            json.dump(st, fh, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print('⚠️  [状态] 写入失败:', e)
+    def _mut(a, v2):
+        rem = _remark_of(a, create=True)
+        rem['checkinDate'] = today_str()
+        rem['checkinStatus'] = info.get('status', '')
+        rem['checkinCredits'] = info.get('credits', '-')
+        if info.get('expire') is not None:
+            rem['checkinExpire'] = info.get('expire')
+        else:
+            rem.pop('checkinExpire', None)
+        rem['checkinAt'] = info.get('at') or bj()
+    _update_local_json(key, _mut)
 
 
 def cooldown_minutes():
@@ -294,13 +436,11 @@ def cooldown_minutes():
 
 
 def set_cooldown(key, minutes):
-    st = load_state()
-    st['cooldown'][str(key)] = time.strftime('%Y-%m-%d %H:%M', time.localtime(time.time() + minutes * 60))
-    try:
-        with open(STATE_FILE, 'w', encoding='utf-8') as fh:
-            json.dump(st, fh, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print('⚠️  [冷却] 写入失败: %s' % e)
+    until = time.strftime('%Y-%m-%d %H:%M', time.localtime(time.time() + minutes * 60))
+
+    def _mut(a, v2):
+        _remark_of(a, create=True)['checkinCooldown'] = until
+    _update_local_json(key, _mut)
 
 
 def cooldown_left(key, state=None):
@@ -693,6 +833,11 @@ def persist_local_json(acc):
             node['accessToken'] = acc['accessToken']
             if acc.get('refreshToken'):
                 node['refreshToken'] = acc['refreshToken']
+            rem = _remark_of(a, create=True)
+            exp = _jwt_exp(acc['accessToken'])
+            if exp:
+                rem['tokenExpiresAt'] = _bj_text(exp)
+            rem['tokenUpdatedAt'] = int(time.time())
             tmp = LOCAL_ACCOUNTS_FILE + '.tmp'
             with open(tmp, 'w', encoding='utf-8') as fh:
                 json.dump(data, fh, ensure_ascii=False, indent=2)
@@ -735,19 +880,36 @@ def stable_device_id(seed):
 
 
 def load_device_ids():
-    try:
-        with open(DEVICE_ID_FILE, 'r', encoding='utf-8') as fh:
-            return json.load(fh)
-    except Exception:
-        return {}
+    """uid → 稳定设备号：优先 device.deviceId，其次 remark.deviceId。"""
+    ids = {}
+    _, items = _read_local_json()
+    for a in items:
+        if not isinstance(a, dict):
+            continue
+        key = str(a.get('uid') or '').strip()
+        if not key:
+            continue
+        dev = a.get('device') if isinstance(a.get('device'), dict) else {}
+        rem = a.get('remark') if isinstance(a.get('remark'), dict) else {}
+        did = str(dev.get('deviceId') or a.get('deviceId') or rem.get('deviceId') or '').strip()
+        if is_valid_device_id(did):
+            ids[key] = did
+    return ids
 
 
 def save_device_ids(ids):
-    try:
-        with open(DEVICE_ID_FILE, 'w', encoding='utf-8') as fh:
-            json.dump(ids, fh, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print('⚠️  [设备号] 持久化失败: %s' % e)
+    """把生成的稳定设备号写进 account.remark.deviceId（device 块已有 deviceId 时不覆盖）。"""
+    for key, did in (ids or {}).items():
+        did = str(did or '').strip()
+        if not is_valid_device_id(did):
+            continue
+
+        def _mut(a, v2, did=did):
+            dev = a.get('device') if isinstance(a.get('device'), dict) else {}
+            if str(dev.get('deviceId') or a.get('deviceId') or '').strip():
+                return
+            _remark_of(a, create=True)['deviceId'] = did
+        _update_local_json(key, _mut)
 
 
 def local_device_ids():
@@ -799,8 +961,7 @@ def device_id_for(acc, manual=''):
     if seed in ids:
         return ids[seed]
     new_id = stable_device_id(seed)
-    ids[seed] = new_id
-    save_device_ids(ids)
+    save_device_ids({seed: new_id})
     return new_id
 
 
@@ -919,6 +1080,66 @@ def filter_only(accounts):
     return accounts
 
 
+def _local_ide_account():
+    """读本机 Trae 客户端当前登录态，返回账号 dict；失败返回 None。
+
+    客户端刷新 token 会轮换 refreshToken，使 !trae.json 里的副本失效（20101）。
+    以客户端为准才能续期成功、且签到态与 IDE 显示一致。
+    """
+    sp = os.getenv('TRAE_STORAGE_PATH', '').strip() or find_storage_json()
+    if not sp:
+        return None
+    try:
+        d, real = load_from_storage(sp)
+        acc = normalize(d, '本机 Trae 登录态', '', real)
+        if not (acc.get('accessToken') and acc.get('uid')):
+            return None
+        acct = d.get('account') if isinstance(d.get('account'), dict) else {}
+        nm = str(acct.get('username') or '').strip()
+        ph = str(acct.get('nonPlainTextMobile') or '').strip()
+        if nm:
+            acc['remark']['name'] = nm
+        if ph:
+            acc['remark']['phone'] = ph
+        acc['_name'] = acct_name({'uid': acc['uid'], 'remark': acc['remark']}, '本机账号')
+        keys = local_device_keys()
+        if keys:
+            acc['deviceKeyPem'] = keys['privateKeyPem']
+            acc['devicePubPem'] = keys['publicKeyPem']
+            acc['deviceId'] = acc.get('deviceId') or keys['deviceId']
+            acc['machineId'] = acc.get('machineId') or keys.get('machineId', '')
+        return acc
+    except Exception:
+        return None
+
+
+def _prefer_local_ide(accounts):
+    """用本机客户端实时凭据覆盖同 uid 账号；本机账号不在列表时追加。"""
+    loc = _local_ide_account()
+    if not loc:
+        return accounts
+    uid = loc['uid']
+    for a in accounts:
+        if str(a.get('uid') or '').strip() != uid:
+            continue
+        a['accessToken'] = loc['accessToken']
+        a['refreshToken'] = loc['refreshToken'] or a.get('refreshToken')
+        for k in ('deviceId', 'deviceKeyPem', 'devicePubPem', 'machineId'):
+            if loc.get(k):
+                a[k] = loc[k]
+        rem = _remark_of(a, create=True)
+        if loc['remark'].get('name'):
+            rem['name'] = loc['remark']['name']
+        if loc['remark'].get('phone'):
+            rem['phone'] = loc['remark']['phone']
+        a['_name'] = acct_name(a, a.get('_name') or '账号')
+        print('🖥️  [本机] %s 使用 Trae 客户端当前登录态' % a['_name'])
+        return accounts
+    accounts.append(loc)
+    print('🖥️  [本机] 追加 Trae 客户端当前登录账号 %s' % loc['_name'])
+    return accounts
+
+
 def _load_local_json_accounts():
     """脚本同目录 !trae.json → 账号列表；文件不存在或不可用返回 None。"""
     if not os.path.isfile(LOCAL_ACCOUNTS_FILE):
@@ -953,7 +1174,12 @@ def load_accounts():
     # 0) 优先：脚本同目录 !trae.json（存在即忽略环境变量账号配置）
     local = _load_local_json_accounts()
     if local is not None:
-        return filter_only(apply_cache(local))
+        return filter_only(_prefer_local_ide(apply_cache(local)))
+
+    # 0.5) 没有 !trae.json 时，本机 Trae 客户端登录态也可直接用
+    ide = _prefer_local_ide([])
+    if ide:
+        return filter_only(apply_cache(ide))
 
     # 1) 多账号：TRAE_ACCOUNTS 为 JSON 数组
     raw_list = os.getenv('TRAE_ACCOUNTS', '').strip()
@@ -1269,6 +1495,10 @@ def checkin_account(acc, cache):
     if code == RATE_CODE and os.getenv('TRAE_ROTATE', '1').strip() != '0':
         if rotate_device_id(acc):
             ok, code, msg, gained = claim_with_retry(acc, cache)
+    if code == ALREADY_CODE and os.getenv('TRAE_ROTATE', '1').strip() != '0':
+        # 9095 是「该设备今日已签到」，不代表本账号签过：换一个尚未用过的真实设备号再试
+        if rotate_device_id(acc):
+            ok, code, msg, gained = claim_with_retry(acc, cache)
     if code == RATE_CODE:
         set_cooldown(_acct_key(acc), cooldown_minutes())
     if ok:
@@ -1300,13 +1530,25 @@ def checkin_account(acc, cache):
         result['detail'] = _with_expire(result['detail'], result['expire'])
         print('🎉 [结果] 签到成功（已回查确认）')
     elif code == ALREADY_CODE:
-        info = credits_info(acc)
-        result['icon'] = '☑️'
-        result['status'] = '已签到'
-        result['credits'] = info.get('remain') if (info and info.get('remain') is not None) else credits
-        result['expire'] = info.get('expire') if info else None
-        result['detail'] = _with_expire('今日已签到(9095)', result['expire'])
-        print('☑️  [结果] 今日已签到')
+        # 9095 只说明「当前设备今日已签到」，可能是别的账号用掉了；
+        # 必须回查本账号的 checked_in，否则会把没过签的账号误记成已签到、当天再也不重试。
+        checked_now, _, _, _, _ = status_of(acc['accessToken'], acc['deviceId'])
+        if checked_now:
+            info = credits_info(acc)
+            result['icon'] = '☑️'
+            result['status'] = '已签到'
+            result['credits'] = info.get('remain') if (info and info.get('remain') is not None) else credits
+            result['expire'] = info.get('expire') if info else None
+            result['detail'] = _with_expire('今日已签到(9095)', result['expire'])
+            print('☑️  [结果] 今日已签到')
+        else:
+            result['icon'] = '⏳'
+            result['status'] = '待重试'
+            result['credits'] = credits if credits is not None else '-'
+            result['detail'] = ('设备今日已被其它账号签到(9095)，本账号未签成；'
+                                '换一个未使用的真实设备号或明日再试')
+            set_cooldown(_acct_key(acc), cooldown_minutes())
+            print('⏳ [结果] 设备号被占，本账号未签到，转下轮')
     elif code == RATE_CODE:
         result['icon'] = '⏳'
         result['status'] = '待重试'
