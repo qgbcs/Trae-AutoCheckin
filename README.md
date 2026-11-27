@@ -18,7 +18,7 @@
 
 ## 📖 简介
 
-**Trae AutoCheckin** 是一套用于 Trae 的积分自动化工具，包含 4 个独立脚本：
+**Trae AutoCheckin** 是一套用于 Trae 的积分自动化工具，包含 4 个主脚本和 2 个辅助脚本：
 
 | 脚本 | 作用 |
 | :--- | :--- |
@@ -26,6 +26,8 @@
 | `trae_credit_monitor.py` | 📊 只读查询积分「已用 / 剩余 / 最近过期」，绝不签到 |
 | `trae_sms_login.py` | 🌐 网页 OAuth 登录换 Token（真浏览器走官网，验证码/滑块无忧） |
 | `trae_get_token.py` | 🔑 从 Trae 客户端一键提取 refreshToken / 生成 TRAE_ACCOUNTS（免抓包） |
+| `trae_remote_creds.py` | 🔗 经 MQTT RPC 抓取远端机器正在使用的凭据，按 uid 合并回 `!trae.json` |
+| `trae_phone.py` | 📱 核对手机号掩码 / 可选远端日志扫描，结果写 `remark.phone` |
 
 纯 **Python 标准库**实现，**无需 pip 安装任何依赖**，可直接丢进青龙面板 / 本地 crontab / 任意定时任务运行。
 
@@ -138,7 +140,9 @@ python trae_sms_login.py --no-open  # 只打印授权 URL，自己手动打开
 python trae_sms_login.py --selftest # 离线自检（不联网、不占用端口）
 ```
 
-运行后会打印 `refreshToken` / `accessToken`（并保存到 `trae_sms_accounts.json`）。
+运行后会打印 `refreshToken` / `accessToken`，并按 uid 合并进同目录 `!trae.json`
+（只更新 `credential` 与 `remark` 的登录信息，保留原 `device` / `machine`）。
+需要单独导出时用 `-o 文件`。
 
 > ⚠️ 需要本机装过一次 Trae 客户端：脚本从它的 `storage.json` 取**设备身份**
 > （device_id / 公钥 / machineId），与授权 URL 同源；回调端口固定 `17388`，
@@ -151,6 +155,47 @@ python trae_sms_login.py --selftest # 离线自检（不联网、不占用端口
 
 - 提取前请确保 **Trae 客户端已登录**，否则读不到凭据。
 - 一个账号只在一处刷新（要么青龙，要么其它工具），**别同时挂两处**，否则 token 会互相顶失效。
+
+---
+
+## 🔗 远端凭据（可选 · 需要 multi_mqtt）
+
+本机没登录、但另一台机器（如 `lenovo`）的 Trae 客户端正登着目标账号时，可以不重新登录，
+直接让那台机器把它 `storage.json` 里的凭据读出来：
+
+```bash
+python trae_remote_creds.py --list                   # 看机器 / 通道 / 账号对应
+python trae_remote_creds.py --host lenovo --dry-run  # 只读，不写回
+python trae_remote_creds.py --host lenovo --verify   # 写回 !trae.json 并查一次积分
+```
+
+`!trae.json` 的 `machines` 结构（v3）：
+
+```json
+{
+  "version": 3,
+  "machines": {
+    "lenovo": {
+      "hostname": "W10-20190109554",
+      "machineId": "7439a63f2cfab39210c5edee4213693ee939269836d29764b9342bf8340c6e8c",
+      "repoPath": "C:\\test\\github\\multi_mqtt",
+      "mqtt": [
+        {"request_topic": "LENOVO_INVALID_03fe56", "k": "2**222", "mb": 6, "timeout": 20},
+        {"request_topic": "lenovo", "k": "2**222", "mb": 6, "timeout": 20}
+      ]
+    }
+  }
+}
+```
+
+- `machines` 的键是**机器名**，`accounts[].machine` 引用它；真实 MQTT topic 写在 `mqtt[].request_topic`。
+- `mqtt` 是**通道列表**，顺序即优先级：前一个超时 / 异常 / `ok=False` 才试下一个，任一成功即返回。
+- 通道键名必须用 `client_mqtt` 的别名：`request_topic` / `reply_topic` / `k`（或 `private_key`）/
+  `mb`（或 `min_broker_count`）/ `timeout` / `a` / `ts` / `badd`。写 `privateKey` / `minBrokerCount`
+  这类旧名字会直接报错，不会被静默忽略。
+- 空字符串等于未配置（`reply_topic: ""` 会被丢弃，避免客户端订阅空 topic 失败）。
+- `repoPath` 放在 machine 层级，也可用环境变量 `TRAE_MQTT_REPO` 覆盖。
+- 抓取默认**只读**：不加 `--refresh` 就不会轮换 refreshToken，不会把远端客户端顶下线。
 
 ---
 
@@ -314,8 +359,8 @@ TRAE_ACCOUNT_DIR="/your/accounts/dir" python trae_get_token.py --accounts
 
 ```text
         ┌──────────────────────────────────────────────────┐
-        │  读取 token 缓存（.trae_token_cache.json）        │
-        │  已签到账号 → 跳过（当日状态文件）                 │
+        │  读取 !trae.json（credential + remark）          │
+        │  已签到账号 → 跳过（remark.checkinDate）          │
         └───────────────────────┬──────────────────────────┘
                                 │
               ┌─────────────────┴─────────────────┐
@@ -330,7 +375,7 @@ TRAE_ACCOUNT_DIR="/your/accounts/dir" python trae_get_token.py --accounts
                            │                    │
                 ┌──────────┴──────────┐         │
                 ▼                     ▼         ▼
-         checked_in=true      checked_in=false   写回缓存（链式回写）
+         checked_in=true      checked_in=false   写回 !trae.json（链式回写）
               │                     │
               ▼                     ▼
          ☑️ 今日已签到          发送 claim（每账号仅 1 次）
@@ -413,7 +458,7 @@ python trae_get_token.py
 <summary><b>为什么有两个脚本？</b></summary>
 
 `trae_checkin.py` 负责签到（主脚本），`trae_credit_monitor.py` 负责只读查询积分。
-两者共用同一份 token 缓存，互不干扰。
+两者共用同一份 `!trae.json`，互不干扰。
 </details>
 
 ---
@@ -426,6 +471,8 @@ Trae-AutoCheckin/
 ├── trae_credit_monitor.py      # 📊 积分只读监控
 ├── trae_sms_login.py           # 🌐 网页 OAuth 登录换 Token（真浏览器流程）
 ├── trae_get_token.py           # 🔑 refreshToken 提取 + --accounts 一键生成 TRAE_ACCOUNTS
+├── trae_remote_creds.py        # 🔗 MQTT RPC 抓取远端凭据（machines.mqtt 通道列表）
+├── trae_phone.py               # 📱 手机号掩码核对 / 远端日志扫描
 ├── assets/donate/              # ☕ 投喂收款码（支付宝 / 微信）
 ├── .gitignore                  # 🚫 运行时缓存与账号文件永不入库
 ├── LICENSE                     # 📄 MIT

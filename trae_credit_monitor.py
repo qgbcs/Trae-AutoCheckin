@@ -33,39 +33,143 @@ UA = 'Trae/1.0'
 IdeVersion = '1.107.1'
 AUTH_FAIL_CODES = (1001, 1002)
 
-# ══════════════════ 缓存 ══════════════════
-def _cache_path():
-    p = os.environ.get('TRAE_TOKEN_CACHE', '').strip()
-    if p:
-        return p
-    for cand in ('/ql/data/config/.trae_token_cache.json',
-                 os.path.join(os.path.dirname(os.path.abspath(__file__)), '.trae_token_cache.json')):
-        d = os.path.dirname(cand)
-        if d and os.path.isdir(d):
-            return cand
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), '.trae_token_cache.json')
+# ══════════════════ token 状态（唯一来源 !trae.json） ══════════════════
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(HERE, '!trae.json')
+
+
+def _read_local_json():
+    """读 !trae.json，返回 (data, items)；缺失/损坏/结构不认识时返回 (None, [])。"""
+    try:
+        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception:
+        return None, []
+    if isinstance(data, dict):
+        items = data.get('accounts')
+        if isinstance(items, list):
+            return data, items
+        return data, [data]
+    if isinstance(data, list):
+        return data, data
+    return None, []
+
+
+def _remark_of(a, create=False):
+    rem = a.get('remark')
+    if isinstance(rem, dict):
+        return rem
+    if create:
+        rem = {}
+        a['remark'] = rem
+        return rem
+    return {}
+
+
+def _bj_text(ts):
+    """epoch 秒 → 北京时间 YYYY-MM-DD HH:MM:SS（remark.tokenExpiresAt 的格式）。"""
+    try:
+        return datetime.datetime.fromtimestamp(
+            int(ts), datetime.timezone(datetime.timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S')
+    except Exception:
+        return ''
+
+
+def _bj_epoch(text):
+    try:
+        dt = datetime.datetime.strptime(str(text), '%Y-%m-%d %H:%M:%S')
+        return int(dt.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=8))).timestamp())
+    except Exception:
+        return 0
 
 
 def load_cache():
-    try:
-        with open(_cache_path(), 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except Exception:
-        return {}
+    """uid → {accessToken, refreshToken, expiresAt, updatedAt}，只从 !trae.json 的账号还原。"""
+    cache = {}
+    _, items = _read_local_json()
+    for a in items:
+        if not isinstance(a, dict):
+            continue
+        uid = str(a.get('uid') or '').strip()
+        if not uid:
+            continue
+        cred = a.get('credential') if isinstance(a.get('credential'), dict) else a
+        rem = a.get('remark') if isinstance(a.get('remark'), dict) else {}
+        at = str(cred.get('accessToken') or '')
+        rt = str(cred.get('refreshToken') or '')
+        if not (at and rt):
+            continue
+        try:
+            upd = int(rem.get('tokenUpdatedAt') or 0)
+        except Exception:
+            upd = 0
+        cache[uid] = {'accessToken': at, 'refreshToken': rt,
+                      'expiresAt': _jwt_exp(at) or _bj_epoch(rem.get('tokenExpiresAt')),
+                      'updatedAt': upd}
+    return cache
 
 
 def save_cache(cache):
+    """把 token 写回 !trae.json（只动 credential 与 remark.tokenExpiresAt/tokenUpdatedAt）。"""
+    if not isinstance(cache, dict) or not cache:
+        return False
+    data, items = _read_local_json()
+    if data is None:
+        return False
+    v2 = isinstance(data, dict) and isinstance(data.get('accounts'), list)
+    changed = False
+    for a in items:
+        if not isinstance(a, dict):
+            continue
+        uid = str(a.get('uid') or '').strip()
+        rec = cache.get(uid) if uid else None
+        if not isinstance(rec, dict) or not rec.get('accessToken'):
+            continue
+        node = a.get('credential') if v2 else a
+        if not isinstance(node, dict):
+            if not v2:
+                continue
+            node = {}
+            a['credential'] = node
+        at = str(rec['accessToken'])
+        rt = str(rec.get('refreshToken') or '')
+        if node.get('accessToken') != at:
+            node['accessToken'] = at
+            changed = True
+        if rt and node.get('refreshToken') != rt:
+            node['refreshToken'] = rt
+            changed = True
+        rem = _remark_of(a, create=True)
+        info = _LOCAL_IDE.get(uid) or {}
+        nm = str(info.get('name') or '').strip()
+        if nm and rem.get('name') != nm:
+            rem['name'] = nm
+            changed = True
+        ph = str(info.get('phone') or '').strip()
+        if ph and rem.get('phone') != ph:
+            rem['phone'] = ph
+            changed = True
+        exp = int(rec.get('expiresAt') or 0)
+        if exp:
+            txt = _bj_text(exp)
+            if txt and rem.get('tokenExpiresAt') != txt:
+                rem['tokenExpiresAt'] = txt
+                changed = True
+        upd = int(rec.get('updatedAt') or 0)
+        if upd and rem.get('tokenUpdatedAt') != upd:
+            rem['tokenUpdatedAt'] = upd
+            changed = True
+    if not changed:
+        return False
     try:
-        path = _cache_path()
-        d = os.path.dirname(path)
-        if d and not os.path.isdir(d):
-            os.makedirs(d, exist_ok=True)
-        tmp = path + '.tmp'
+        tmp = CONFIG_FILE + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(cache, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONFIG_FILE)
+        return True
     except Exception as e:
         print('⚠️  [缓存] 写入失败:', e)
+        return False
 
 
 # ══════════════════ HTTP ══════════════════
@@ -366,40 +470,25 @@ def _lookup_cache(cache, key, uid, at_env):
 
 
 def persist_local_json(uid, new_at, new_rt, seed_rt=''):
-    """把轮换后的 token 写回脚本同目录的 !trae.json（本模式下载荷的唯一来源）。"""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '!trae.json')
-    if not os.path.isfile(path):
+    """把轮换后的 token 写回脚本同目录的 !trae.json（与 save_cache 同一套写入）。"""
+    uid = (uid or '').strip()
+    if not (uid and new_at):
         return
-    try:
-        with open(path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        v2 = isinstance(data, dict) and isinstance(data.get('accounts'), list)
-        items = data['accounts'] if v2 else (data if isinstance(data, list) else [data])
-        for a in items:
-            if not isinstance(a, dict):
-                continue
-            fuid = str(a.get('uid') or '').strip()
-            node = a.get('credential') if v2 else a
-            if not isinstance(node, dict):
-                node = {}
-                if v2:
-                    a['credential'] = node
-            hit = (uid and fuid == uid) or ((not uid) and seed_rt and node.get('refreshToken') == seed_rt)
-            if not hit:
-                continue
-            if node.get('accessToken') == new_at and node.get('refreshToken') == new_rt:
+    # 文件里已经是同一对 token 且到期时间一致时不再写盘（避免每轮刷新时间戳）
+    exp = _jwt_exp(new_at)
+    same = False
+    _, items = _read_local_json()
+    for a in items:
+        if isinstance(a, dict) and str(a.get('uid') or '').strip() == uid:
+            cred = a.get('credential') if isinstance(a.get('credential'), dict) else a
+            rem = a.get('remark') if isinstance(a.get('remark'), dict) else {}
+            same = cred.get('accessToken') == new_at and (not new_rt or cred.get('refreshToken') == new_rt)
+            if same and _bj_text(exp) == str(rem.get('tokenExpiresAt') or ''):
                 return
-            node['accessToken'] = new_at
-            if new_rt:
-                node['refreshToken'] = new_rt
-            tmp = path + '.tmp'
-            with open(tmp, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, path)
-            print('  💾 [续期] !trae.json 中 %s 的 token 已回写' % acct_name(a, fuid or '账号'))
-            return
-    except Exception as e:
-        print('  ⚠️  [续期] !trae.json 回写失败:', e)
+            break
+    if save_cache({uid: {'accessToken': new_at, 'refreshToken': new_rt or '',
+                         'expiresAt': exp, 'updatedAt': 0 if same else int(time.time())}}):
+        print('  💾 [续期] !trae.json 中 %s 的 token 已回写' % uid)
 
 
 def get_token(idx, rt_env, did_env, cache, force_refresh=False, keys=None, at_env='', uid=''):
@@ -510,22 +599,41 @@ def fmt_expire(ts, amount=None):
     return s
 
 
-def credits_summary(token, device_id, tries=3):
+def credits_summary(token, device_id, tries=3, detail=None):
+    """detail 非 None 时，失败原因会写回 detail（status/text/parse），供调用方输出详情。"""
     for attempt in range(tries):
         status, text = _post(EP_ENTITLE, ug_headers(token, device_id), json.dumps({'require_usage': True, 'full_data': True}))
         if status < 0:
+            if detail is not None:
+                detail.update(status=status, text=text)
             time.sleep(4 + attempt * 4); continue
         try:
             b = json.loads(text)
-            s = b.get('usage_summary', {})
-            total = s.get('total_amount')
-            used = s.get('consumed_amount')
-            remain = round(total - used, 2) if (total is not None and used is not None) else None
-            return {'total': total, 'used': used, 'remain': remain, 'code': b.get('code', -1),
-                    'expire': pack_expiry(b.get('user_entitlement_pack_list'))}
-        except Exception:
+        except Exception as e:
+            if detail is not None:
+                detail.update(status=status, text=text, parse=str(e))
             time.sleep(4 + attempt * 4); continue
+        s = b.get('usage_summary', {})
+        total = s.get('total_amount')
+        used = s.get('consumed_amount')
+        remain = round(total - used, 2) if (total is not None and used is not None) else None
+        return {'total': total, 'used': used, 'remain': remain, 'code': b.get('code', -1),
+                'message': _api_message(b),
+                'expire': pack_expiry(b.get('user_entitlement_pack_list'))}
     return None
+
+
+def _api_message(b):
+    """从响应里提取可读的错误信息（ResponseMetadata.Error 或 message）。"""
+    try:
+        err = (b.get('ResponseMetadata') or {}).get('Error') or {}
+        msg = ((err.get('Data') or {}).get('__Message.error')) or err.get('Message') or b.get('message') or ''
+        code = err.get('Code')
+        if code and str(code) not in str(msg):
+            msg = 'code=%s %s' % (code, msg)
+        return str(msg).strip()
+    except Exception:
+        return ''
 
 
 def token_ok(token, device_id):
@@ -557,6 +665,67 @@ def bj():
 
 
 # ══════════════════ 账号选择 ══════════════════
+_LOCAL_IDE = {}  # uid → {'name','phone'}，来自本机 Trae 客户端当前登录态
+
+
+def _local_ide_credential():
+    """读本机 Trae 客户端当前登录态（storage.json 解密）。
+
+    客户端刷新 token 时会轮换 refreshToken，!trae.json 里的副本随之失效（20101）。
+    以客户端为准，查询结果才能和 IDE 界面显示一致；任何异常都返回 None，不影响主流程。
+    """
+    try:
+        import trae_remote_creds as _rc
+        blob = _rc.local_blob()
+        plain, _ = _rc.dec_storage((blob.get('cloudide') or '').strip())
+        o = json.loads(plain)
+        at = str(o.get('token') or '').strip()
+        rt = str(o.get('refreshToken') or '').strip()
+        uid = str(o.get('userId') or '').strip()
+        if not (at and uid):
+            return None
+        acct = o.get('account') if isinstance(o.get('account'), dict) else {}
+        did = str(blob.get('did') or '').strip()
+        keys = None
+        if did and blob.get('device'):
+            try:
+                dev = json.loads(_rc.dec_storage(blob['device'].strip())[0])
+                priv = norm_pem(dev.get('privateKeyPEM') or '')
+                pub = norm_pem(dev.get('publicKeyPEM') or '')
+                if priv and pub:
+                    keys = {'deviceId': did, 'privateKeyPem': priv, 'publicKeyPem': pub,
+                            'machineId': str(blob.get('machineId') or '').strip()}
+            except Exception:
+                keys = None
+        return {'uid': uid, 'accessToken': at, 'refreshToken': rt, 'deviceId': did, 'keys': keys,
+                'name': str(acct.get('username') or '').strip(),
+                'phone': str(acct.get('nonPlainTextMobile') or '').strip(),
+                'storage': str(blob.get('storage') or '')}
+    except Exception:
+        return None
+
+
+def _merge_local_ide(accounts):
+    """用本机客户端的实时 token/用户名覆盖 !trae.json 里的同名账号；没有则追加。"""
+    loc = _local_ide_credential()
+    if not loc:
+        return accounts
+    uid = loc['uid']
+    base = loc['name'] or '{uid:%s}' % uid
+    label = '%s %s' % (base, loc['phone']) if loc['phone'] else base
+    _LOCAL_IDE[uid] = {'name': loc['name'], 'phone': loc['phone']}
+    for i, (idx, rt, did, _label, keys, at_env, auid) in enumerate(accounts):
+        if auid == uid or (not auid and _jwt_uid(at_env) == uid):
+            accounts[i] = (idx, loc['refreshToken'] or rt, loc['deviceId'] or did, label,
+                           loc['keys'] or keys, loc['accessToken'], uid)
+            print('🖥️  [本机] %s 使用 Trae 客户端当前登录态' % label)
+            return accounts
+    accounts.append((len(accounts) + 1, loc['refreshToken'], loc['deviceId'], label,
+                     loc['keys'], loc['accessToken'], uid))
+    print('🖥️  [本机] 追加 Trae 客户端当前登录账号 %s' % label)
+    return accounts
+
+
 def _accounts_from_local_json():
     """读取脚本同目录的 !trae.json；不存在或不可用返回 None。
     兼容 v2：{"machines":{...},"accounts":[{uid,machine,credential,device,remark}]}。"""
@@ -600,10 +769,10 @@ def _accounts_from_local_json():
                     'deviceName': (a.get('deviceName') or '').strip()}
         accounts.append((idx, rt, did, label, keys, at, uid))
     if not accounts:
-        print('⚠️  !trae.json 中无可用 refreshToken，回退到环境变量')
-        return None
+        print('⚠️  !trae.json 中无可用 refreshToken，尝试本机 Trae 登录态')
+        return _merge_local_ide([]) or None
     print('📁 检测到同目录 !trae.json，共 %d 个账号（已忽略环境变量账号配置）' % len(accounts))
-    return accounts
+    return _merge_local_ide(accounts)
 
 
 def load_accounts():
@@ -615,6 +784,11 @@ def load_accounts():
     local = _accounts_from_local_json()
     if local:
         return local
+
+    local_ide = _merge_local_ide([])
+    if local_ide:
+        print('🖥️  未找到 !trae.json，使用本机 Trae 登录态（%d 个账号）' % len(local_ide))
+        return local_ide
 
     raw = os.environ.get('TRAE_ACCOUNTS', '').strip()
     if raw:
@@ -686,13 +860,31 @@ def main():
         if uid:
             # 实际使用的 token 若比 !trae.json 里的新（来自缓存），顺手把文件同步成同一条链
             persist_local_json(uid, token, new_rt or '')
-        cs = credits_summary(token, did)
+        detail = {}
+        cs = credits_summary(token, did, detail=detail)
         if cs and cs.get('code') in AUTH_FAIL_CODES:
+            print('🔑 [刷新] %s 查询返回 code=%s，尝试续期 ...' % (name, cs.get('code')))
             token, did, new_rt, err = get_token(idx, rt, did, cache, force_refresh=True, keys=keys, at_env=at_env, uid=uid)
-            cs = credits_summary(token, did) if token else None
+            detail = {}
+            cs = credits_summary(token, did, detail=detail) if token else None
+            if not token:
+                reason = 'token 已失效，续期失败：%s' % err
+            else:
+                reason = '续期后仍查询失败'
+        else:
+            reason = '查询失败'
         if not cs or cs.get('total') is None:
-            print('❌ [%s] 查询失败' % name)
-            fail.append(name); out.append('❌ %s：查询失败' % name); continue
+            if cs is not None:
+                if cs.get('code') in AUTH_FAIL_CODES:
+                    reason = '鉴权失败 code=%s：%s' % (cs.get('code'), cs.get('message') or 'token 被服务端拒绝，需重新登录')
+                else:
+                    reason = '接口返回异常 code=%s：%s' % (cs.get('code'), cs.get('message') or '无 usage_summary')
+            elif detail.get('status') is not None and detail.get('status') < 0:
+                reason = '网络错误：%s' % str(detail.get('text') or '')[:160]
+            elif detail.get('parse'):
+                reason = '响应解析失败：%s，原文 %s' % (detail.get('parse'), str(detail.get('text') or '')[:160])
+            print('❌ [%s] 查询失败: %s' % (name, reason))
+            fail.append('%s 查询失败' % name); out.append('❌ %s：查询失败（%s）' % (name, reason)); continue
         line = '%s：已用 %s · 剩余 %s' % (name, cs.get('used'), cs.get('remain'))
         exp = cs.get('expire')
         if exp:

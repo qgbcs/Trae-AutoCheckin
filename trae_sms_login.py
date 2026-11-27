@@ -34,7 +34,9 @@ Trae 网页登录取凭据（OAuth 版） · trae_sms_login.py
 ⚠️ 注意
   • 回调端口**固定 17388**：官网靠探测这个端口判断「客户端在线」，
     换端口或端口被占都会导致页面卡在「认证中」——被占时先退出 Trae 客户端。
-  • 回调只绑 127.0.0.1，不对外网开放；结果保存到 trae_sms_accounts.json。
+  • 回调只绑 127.0.0.1，不对外网开放；结果按 uid 合并进同目录 !trae.json
+    （只改 credential 与 remark 的登录信息，保留原 device / machine）。
+    需要单独导出时用 -o 文件 或 TRAE_SMS_OUT 指定路径。
 ────────────────────────────────────────────────────────────
 """
 import argparse
@@ -236,8 +238,9 @@ def load_device_identity(storage_path=None):
     env_id = (os.environ.get("TRAE_DEVICE_ID") or "").strip()
     env_pub = (os.environ.get("TRAE_DEVICE_PUB_PEM") or "").replace("\\n", "\n").strip()
     env_mid = (os.environ.get("TRAE_MACHINE_ID") or "").strip()
+    env_key = (os.environ.get("TRAE_DEVICE_KEY_PEM") or "").replace("\\n", "\n").strip()
     if env_id and env_pub:
-        return {"device_id": env_id, "public_key": env_pub,
+        return {"device_id": env_id, "public_key": env_pub, "private_key": env_key,
                 "machine_id": env_mid, "from": "env"}
     paths = [storage_path] if storage_path else list(candidate_paths())
     for p in paths:
@@ -264,6 +267,7 @@ def load_device_identity(storage_path=None):
         pub = (dev.get("publicKeyPEM") or "").strip()
         if pub:
             return {"device_id": did, "public_key": pub,
+                    "private_key": (dev.get("privateKeyPEM") or "").strip(),
                     "machine_id": (s.get("telemetry.machineId") or "").strip(), "from": p}
     return None
 
@@ -773,8 +777,109 @@ def run_login(line, dev, sysf, args):
             "refreshToken": tokens["refreshToken"]}
 
 
-def save(result, path=None):
-    path = path or os.environ.get("TRAE_SMS_OUT") or "trae_sms_accounts.json"
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "!trae.json")
+
+
+def jwt_exp(token):
+    try:
+        p = token.split(".")[1]
+        p += "=" * (-len(p) % 4)
+        return int(json.loads(base64.urlsafe_b64decode(p)).get("exp", 0))
+    except Exception:
+        return 0
+
+
+def _bj_text(ts):
+    """epoch 秒 → 北京时间 YYYY-MM-DD HH:MM:SS（remark.tokenExpiresAt 的格式）。"""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(int(ts) + 8 * 3600))
+    except Exception:
+        return ""
+
+
+def merge_config(result, dev=None):
+    """把登录结果按 uid 增量合并进同目录 !trae.json。
+
+    只覆盖 credential 与 remark 的登录信息，原 device / machine 一律保留；
+    uid 不存在时才新建账号（device 块用 storage.json 解出的设备身份，
+    machine 按 hostname 在 machines 里匹配，匹配不到留空）。
+    """
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        print("⚠️ 没读到 %s（%s），结果未落盘" % (CONFIG_FILE, e))
+        return False
+    if not (isinstance(data, dict) and isinstance(data.get("accounts"), list)):
+        print("⚠️ %s 不是 version/machines/accounts 结构，结果未落盘" % CONFIG_FILE)
+        return False
+    uid = str(result.get("uid") or "").strip()
+    if not uid:
+        print("⚠️ 登录结果没有 uid，结果未落盘")
+        return False
+    acct = None
+    for a in data["accounts"]:
+        if isinstance(a, dict) and str(a.get("uid") or "").strip() == uid:
+            acct = a
+            break
+    created = acct is None
+    if created:
+        host = platform.node()
+        machine = ""
+        machines = data.get("machines") if isinstance(data.get("machines"), dict) else {}
+        for key, m in machines.items():
+            if isinstance(m, dict) and str(m.get("hostname") or "").strip() == host:
+                machine = key
+                break
+        acct = {"uid": uid, "machine": machine, "credential": {}, "remark": {}}
+        if dev:
+            block = {"deviceId": str(dev.get("device_id") or "").strip(),
+                     "deviceKeyPem": str(dev.get("private_key") or "").strip(),
+                     "devicePubPem": str(dev.get("public_key") or "").strip(),
+                     "machineId": str(dev.get("machine_id") or "").strip(),
+                     "deviceName": host}
+            block = {k: v for k, v in block.items() if v}
+            if block:
+                acct["device"] = block
+        data["accounts"].append(acct)
+    cred = acct.get("credential")
+    if not isinstance(cred, dict):
+        cred = {}
+        acct["credential"] = cred
+    if result.get("accessToken"):
+        cred["accessToken"] = result["accessToken"]
+    if result.get("refreshToken"):
+        cred["refreshToken"] = result["refreshToken"]
+    rem = acct.get("remark")
+    if not isinstance(rem, dict):
+        rem = {}
+        acct["remark"] = rem
+    name = str((result.get("remark") or {}).get("name") or "").strip()
+    if name and (created or not str(rem.get("name") or "").strip()):
+        rem["name"] = name
+    exp = jwt_exp(str(cred.get("accessToken") or ""))
+    if exp:
+        rem["tokenExpiresAt"] = _bj_text(exp)
+    rem["lastLoginTime"] = _bj_text(time.time())
+    rem["lastLoginType"] = "sms"
+    rem["tokenUpdatedAt"] = int(time.time())
+    try:
+        tmp = CONFIG_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONFIG_FILE)
+    except Exception as e:
+        print("⚠️ 写入 %s 失败：%s" % (CONFIG_FILE, e))
+        return False
+    print("💾 已%s到 %s（uid=%s）" % ("新增" if created else "合并", CONFIG_FILE, uid))
+    return True
+
+
+def save(result, path=None, dev=None):
+    """默认合并进同目录 !trae.json；显式 -o / TRAE_SMS_OUT 时才导出独立文件。"""
+    path = path or os.environ.get("TRAE_SMS_OUT") or ""
+    if not path:
+        return merge_config(result, dev)
     try:
         data = []
         if os.path.isfile(path):
@@ -784,7 +889,7 @@ def save(result, path=None):
         data.append(result)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-        print("💾 已保存到 %s" % path)
+        print("💾 已导出到 %s" % path)
     except Exception as e:
         print("⚠️ 保存失败：%s" % e)
 
@@ -819,7 +924,7 @@ def main(argv=None):
     ap.add_argument("--no-open", action="store_true", help="不自动打开浏览器，只打印授权 URL")
     ap.add_argument("--timeout", type=int, default=LOGIN_TIMEOUT, help="等待回调的秒数（默认 300）")
     ap.add_argument("--storage", help="指定客户端 storage.json 路径（默认自动探测）")
-    ap.add_argument("-o", "--out", help="结果保存文件（默认 trae_sms_accounts.json）")
+    ap.add_argument("-o", "--out", help="显式导出到单独文件（默认按 uid 合并进同目录 !trae.json）")
     ap.add_argument("--selftest", action="store_true", help="离线自检，不联网、不占用端口")
     args = ap.parse_args(argv)
 
@@ -839,7 +944,7 @@ def main(argv=None):
     while True:
         result = run_login(line, dev, sysf, args)
         if result:
-            save(result, args.out)
+            save(result, args.out, dev)
         try:
             again = input("➡️  继续登录下一个账号？(y/N)：").strip().lower()
         except EOFError:

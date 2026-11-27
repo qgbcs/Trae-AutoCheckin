@@ -243,41 +243,43 @@ def jwt_uid(token):
         return ""
 
 
-def cache_files():
-    """token 缓存的候选位置（与签到脚本保持一致）。"""
-    env = os.environ.get("TRAE_TOKEN_CACHE", "").strip()
-    if env:
-        yield env
+def local_json_files():
+    """!trae.json 的候选位置（脚本目录优先，其次当前目录）。"""
     here = os.path.dirname(os.path.abspath(__file__))
-    yield os.path.join("/ql/data/config", ".trae_token_cache.json")
-    yield os.path.join(here, ".trae_token_cache.json")
-    yield os.path.join(os.getcwd(), ".trae_token_cache.json")
+    yield os.path.join(here, "!trae.json")
+    yield os.path.join(os.getcwd(), "!trae.json")
 
 
 def load_cache_tokens():
-    """读 token 缓存，按 uid 归位。缓存里是最近一次续期的结果，通常比账号文件新。"""
+    """从 !trae.json 的账号里取最新凭据（uid → 记录），不再读旁路缓存文件。
+
+    tokenExpiresAt 是 "YYYY-MM-DD HH:MM:SS" 定长文本，直接按字符串比新旧即可。
+    """
     out = {}
-    for p in cache_files():
+    for p in local_json_files():
         if not os.path.isfile(p):
             continue
         try:
-            d = json.load(open(p, encoding="utf-8"))
+            data = json.load(open(p, encoding="utf-8"))
         except Exception:
             continue
-        if not isinstance(d, dict):
+        items = data.get("accounts") if isinstance(data, dict) else data
+        if not isinstance(items, list):
             continue
-        for v in d.values():
-            at = (v or {}).get("accessToken") or ""
-            rt = (v or {}).get("refreshToken") or ""
-            allow = (v or {}).get("expiresAt") or 0
-            if not (at and rt):
+        for a in items:
+            if not isinstance(a, dict):
                 continue
-            u = jwt_uid(at)
-            if not u:
+            cred = a.get("credential") if isinstance(a.get("credential"), dict) else a
+            rem = a.get("remark") if isinstance(a.get("remark"), dict) else {}
+            at = str(cred.get("accessToken") or "")
+            rt = str(cred.get("refreshToken") or "")
+            u = str(a.get("uid") or "").strip() or jwt_uid(at)
+            if not (at and rt and u):
                 continue
+            exp = str(rem.get("tokenExpiresAt") or "")
             old = out.get(u)
-            if not old or (allow or 0) > (old.get("expiresAt") or 0):
-                out[u] = {"accessToken": at, "refreshToken": rt, "expiresAt": allow}
+            if not old or exp > str(old.get("expiresAt") or ""):
+                out[u] = {"accessToken": at, "refreshToken": rt, "expiresAt": exp}
     return out
 
 
@@ -350,7 +352,7 @@ def accounts_mode():
         for rec in load_from_dir(d):
             add(rec)
 
-    # 缓存里的 token 是最近一次续期的结果，通常比账号文件新 —— 覆盖掉旧的
+    # !trae.json 里的 token 是最近一次续期的结果，通常比客户端 storage.json 新 —— 覆盖掉旧的
     upgraded = 0
     for u, v in load_cache_tokens().items():
         old = seen_entries.get(u)
@@ -359,7 +361,7 @@ def accounts_mode():
             old["refreshToken"] = v["refreshToken"]
             upgraded += 1
     if upgraded:
-        print("[i] 已用 token 缓存里的最新凭据覆盖 %d 个账号" % upgraded, file=sys.stderr)
+        print("[i] 已用 !trae.json 里的最新凭据覆盖 %d 个账号" % upgraded, file=sys.stderr)
 
     if not entries:
         print("[X] 没找到任何可用账号。")
