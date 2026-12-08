@@ -34,4 +34,5 @@ venv/
 # ---- 同步工具 / 临时脚本 ----
 .stfolder/
 .stignore
+*.sync-conflict*
 pythonanywhere_login.py

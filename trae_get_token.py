@@ -208,8 +208,8 @@ def device_keys():
         priv = (dev.get("privateKeyPEM") or "").strip()
         pub = (dev.get("publicKeyPEM") or "").strip()
         if priv and pub:
-            return {"deviceId": did, "privateKeyPem": priv, "publicKeyPem": pub,
-                    "machineId": (s.get("telemetry.machineId") or "").strip(), "from": path}
+            return {"DeviceID": did, "privateKeyPem": priv, "publicKeyPem": pub,
+                    "MachineID": (s.get("telemetry.machineId") or "").strip(), "from": path}
     return None
 
 
@@ -222,8 +222,8 @@ def export_keys_mode():
     print("=" * 64)
     print("设备密钥（来源: %s）" % k["from"])
     print("=" * 64)
-    print("TRAE_DEVICE_ID=%s" % k["deviceId"])
-    print("TRAE_MACHINE_ID=%s" % k["machineId"])
+    print("TRAE_DEVICE_ID=%s" % k["DeviceID"])
+    print("TRAE_MACHINE_ID=%s" % k["MachineID"])
     print()
     print("TRAE_DEVICE_KEY_PEM=%s" % k["privateKeyPem"].replace("\n", "\\n"))
     print()
@@ -339,7 +339,7 @@ def accounts_mode():
                  "remark": {"name": nick} if nick else {}}
         real_did = device_id_in(p)
         if real_did:
-            entry["deviceId"] = real_did
+            entry["DeviceID"] = real_did
         else:
             print("[!] %s 里没有客户端设备号，该账号签到会被服务端拒成 9074" % p,
                   file=sys.stderr)

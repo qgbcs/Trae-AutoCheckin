@@ -11,7 +11,7 @@ Trae AutoCheckin · Trae 每日自动签到（抗 9074 限流版）
   QYWX_TOKEN / WECHAT_WEBHOOK / PLUSPLUS_TOKEN 等推送配置不受影响
 """
 
-import base64, calendar, glob, hashlib, json, os, platform, random, re, sys, time, urllib.request, urllib.error
+import base64, calendar, glob, hashlib, json, os, platform, random, re, sys, time, unicodedata, urllib.request, urllib.error
 
 UgHost = 'https://api.trae.cn'
 OAuthHost = 'https://api.trae.com.cn'
@@ -157,7 +157,7 @@ def load_from_storage(storage_path):
 # 所有旁路状态（token 缓存 / 当日签到 / 设备号）都写进 !trae.json：
 # token → credential + remark.tokenExpiresAt/tokenUpdatedAt
 # 签到 → remark.checkinDate/checkinStatus/checkinCredits/checkinExpire/checkinAt
-# 冷却 → remark.checkinCooldown；稳定设备号 → device.deviceId 或 remark.deviceId
+# 冷却 → remark.checkinCooldown；稳定设备号 → device.DeviceID 或 remark.DeviceID
 def _read_local_json():
     """读 !trae.json，返回 (data, items)；文件缺失/损坏/结构不认识时返回 (None, [])。"""
     try:
@@ -184,6 +184,31 @@ def _remark_of(a, create=False):
         a['remark'] = rem
         return rem
     return {}
+
+
+_SKIP_VALUES = ('1', 'true', 'yes', 'on', 'skip', '忽略', '禁用')
+
+
+def _is_skipped(a):
+    """账号级忽略标记：顶层或 remark 内的 skip / disabled / ignore，真值即本轮跳过。"""
+    if not isinstance(a, dict):
+        return False
+    rem = a.get('remark') if isinstance(a.get('remark'), dict) else {}
+    for src in (a, rem):
+        for k in ('skip', 'disabled', 'ignore'):
+            v = src.get(k)
+            if v is True:
+                return True
+            if isinstance(v, str) and v.strip().lower() in _SKIP_VALUES:
+                return True
+    return False
+
+
+def _skipped_uids():
+    """!trae.json 中已标记忽略的 uid 集合。"""
+    _, items = _read_local_json()
+    return {str(a.get('uid') or '').strip() for a in items
+            if isinstance(a, dict) and str(a.get('uid') or '').strip() and _is_skipped(a)}
 
 
 def _find_item(items, key):
@@ -671,8 +696,8 @@ def local_device_keys():
         pub = (dev.get('publicKeyPEM') or '').strip()
         if not (priv and pub):
             return None
-        return {'deviceId': did, 'privateKeyPem': priv, 'publicKeyPem': pub,
-                'machineId': (storage.get('telemetry.machineId') or '').strip()}
+        return {'DeviceID': did, 'privateKeyPem': priv, 'publicKeyPem': pub,
+                'MachineID': (storage.get('telemetry.machineId') or '').strip()}
     except Exception:
         return None
 
@@ -687,12 +712,12 @@ def norm_pem(v):
 def device_keys_for(acc):
     priv = norm_pem(str(acc.get('deviceKeyPem') or '') or os.getenv('TRAE_DEVICE_KEY_PEM', ''))
     pub = norm_pem(str(acc.get('devicePubPem') or '') or os.getenv('TRAE_DEVICE_PUB_PEM', ''))
-    did = str(acc.get('deviceId') or '').strip()
-    mid = str(acc.get('machineId') or '').strip() or os.getenv('TRAE_MACHINE_ID', '').strip()
-    dname = str(acc.get('deviceName') or '').strip()
+    did = str(acc.get('DeviceID') or '').strip()
+    mid = str(acc.get('MachineID') or '').strip() or os.getenv('TRAE_MACHINE_ID', '').strip()
+    dname = str(acc.get('DeviceName') or '').strip()
     if priv and pub and did:
-        return {'deviceId': did, 'privateKeyPem': priv, 'publicKeyPem': pub,
-                'machineId': mid, 'deviceName': dname}
+        return {'DeviceID': did, 'privateKeyPem': priv, 'publicKeyPem': pub,
+                'MachineID': mid, 'DeviceName': dname}
     local = local_device_keys()
     if local and priv and pub:
         local['privateKeyPem'] = priv
@@ -707,9 +732,9 @@ def device_proof(path, refresh_token, keys, client_id=None, platform_code='IDE_P
     canonical = '\n'.join(['POST', path, client_id or ClientID, refresh_token, str(ts), nonce])
     proof = {'Timestamp': ts, 'Nonce': nonce,
              'Signature': ec_sign(keys['privateKeyPem'], canonical.encode('utf-8'))}
-    info = {'DeviceID': keys.get('deviceId') or '', 'MachineID': keys.get('machineId') or '',
+    info = {'DeviceID': keys.get('DeviceID') or '', 'MachineID': keys.get('MachineID') or '',
             'PlatformCode': platform_code, 'DeviceType': 'PC',
-            'DeviceName': (keys.get('deviceName')
+            'DeviceName': (keys.get('DeviceName')
                            or os.getenv('TRAE_DEVICE_NAME', '').strip() or platform.node() or 'PC'),
             'DeviceModel': os.getenv('TRAE_DEVICE_MODEL', '').strip(),
             'ClientVersion': IdeVersion, 'DevicePublicKey': keys['publicKeyPem'],
@@ -743,6 +768,11 @@ def refresh(refresh_token, keys=None):
                 break
         else:
             status, text = last or (status, text)
+        if status >= 400 or status < 0:
+            # 设备证明与 token 绑定的设备不一致（20403）时，旧版接口不校验 DeviceProof，仍可续期
+            st2, tx2 = exchange_legacy(refresh_token)
+            if st2 < 400:
+                status, text = st2, tx2
     else:
         body = json.dumps({'ClientID': ClientID, 'RefreshToken': refresh_token,
                            'ClientSecret': '-', 'UserID': ''})
@@ -755,6 +785,19 @@ def refresh(refresh_token, keys=None):
         return res.get('Token'), res.get('RefreshToken'), 'ok'
     except Exception as e:
         return None, None, 'parse refresh: %s %s' % (e, text[:200])
+
+
+def exchange_legacy(refresh_token):
+    """旧版无设备证明的 ExchangeToken：设备证明 20403 时的兜底续期路径。"""
+    status, text = -1, 'no attempt'
+    for cid in (ClientIDIde, ClientID):
+        body = json.dumps({'ClientID': cid, 'RefreshToken': refresh_token,
+                           'ClientSecret': '-', 'UserID': ''})
+        status, text = _post(EP_EXCHANGE, {'Content-Type': 'application/json',
+                                           'Accept': 'application/json', 'User-Agent': UA}, body)
+        if status < 400:
+            break
+    return status, text
 
 
 def _explain_refresh_err(text):
@@ -880,7 +923,7 @@ def stable_device_id(seed):
 
 
 def load_device_ids():
-    """uid → 稳定设备号：优先 device.deviceId，其次 remark.deviceId。"""
+    """uid → 稳定设备号：优先 device.DeviceID，其次 remark.DeviceID。"""
     ids = {}
     _, items = _read_local_json()
     for a in items:
@@ -891,14 +934,14 @@ def load_device_ids():
             continue
         dev = a.get('device') if isinstance(a.get('device'), dict) else {}
         rem = a.get('remark') if isinstance(a.get('remark'), dict) else {}
-        did = str(dev.get('deviceId') or a.get('deviceId') or rem.get('deviceId') or '').strip()
+        did = str(dev.get('DeviceID') or a.get('DeviceID') or rem.get('DeviceID') or '').strip()
         if is_valid_device_id(did):
             ids[key] = did
     return ids
 
 
 def save_device_ids(ids):
-    """把生成的稳定设备号写进 account.remark.deviceId（device 块已有 deviceId 时不覆盖）。"""
+    """把生成的稳定设备号写进 account.remark.DeviceID（device 块已有 DeviceID 时不覆盖）。"""
     for key, did in (ids or {}).items():
         did = str(did or '').strip()
         if not is_valid_device_id(did):
@@ -906,9 +949,9 @@ def save_device_ids(ids):
 
         def _mut(a, v2, did=did):
             dev = a.get('device') if isinstance(a.get('device'), dict) else {}
-            if str(dev.get('deviceId') or a.get('deviceId') or '').strip():
+            if str(dev.get('DeviceID') or a.get('DeviceID') or '').strip():
                 return
-            _remark_of(a, create=True)['deviceId'] = did
+            _remark_of(a, create=True)['DeviceID'] = did
         _update_local_json(key, _mut)
 
 
@@ -940,10 +983,10 @@ def local_device_ids():
 def rotate_device_id(acc):
     key = _acct_key(acc)
     name = acc.get('_name') or key
-    tried = {str(acc.get('deviceId') or '').strip()}
+    tried = {str(acc.get('DeviceID') or '').strip()}
     for d in local_device_ids():
         if d not in tried:
-            acc['deviceId'] = d
+            acc['DeviceID'] = d
             print('🔄 [设备号] %s 换用本机客户端的另一个真实设备号 %s' % (name, d))
             return d
     print('ℹ️  [设备号] %s 没有可切换的其它真实设备号（生成号注定 9074，不再更换）' % name)
@@ -951,7 +994,7 @@ def rotate_device_id(acc):
 
 
 def device_id_for(acc, manual=''):
-    did = str(acc.get('deviceId') or '').strip()
+    did = str(acc.get('DeviceID') or '').strip()
     if is_valid_device_id(did):
         return did
     if is_valid_device_id(manual):
@@ -1013,12 +1056,13 @@ def normalize(d, src, name='', real=''):
         remark['name'] = nm
     return {'accessToken': pick(d, 'accessToken', 'token', 'access_token'),
             'refreshToken': pick(d, 'refreshToken', 'refresh_token'),
-            'deviceId': pick(d, 'deviceId', 'device_id') or (real or ''),
-            'deviceKeyPem': pick(d, 'deviceKeyPem', 'device_key_pem'),
-            'devicePubPem': pick(d, 'devicePubPem', 'device_pub_pem'),
-            'machineId': pick(d, 'machineId', 'machine_id'),
-            'deviceName': pick(d, 'deviceName', 'device_name'),
+            'DeviceID': pick(d, 'DeviceID') or (real or ''),
+            'deviceKeyPem': pick(d, 'deviceKeyPem'),
+            'devicePubPem': pick(d, 'devicePubPem'),
+            'MachineID': pick(d, 'MachineID'),
+            'DeviceName': pick(d, 'DeviceName'),
             'uid': uid,
+            'machine': pick(d, 'machine'),
             'remark': remark,
             '_src': src, '_name': acct_name({'uid': uid, 'remark': remark}, name or '账号')}
 
@@ -1033,7 +1077,7 @@ def build_account(raw, name):
         flat.update({k: v for k, v in (raw.get('device') or {}).items() if v})
         raw = flat
     if raw.get('accessToken'):
-        return normalize(raw, 'accounts.json(明文token)', name, str(raw.get('deviceId') or ''))
+        return normalize(raw, 'accounts.json(明文token)', name, str(raw.get('DeviceID') or ''))
     if raw.get('icubeAuth'):
         return normalize(json.loads(decrypt_storage_value(raw['icubeAuth'].strip())),
                          'accounts.json(icubeAuth)', name)
@@ -1058,7 +1102,7 @@ def from_env_only():
         nm = os.getenv('TRAE_NAME%s' % idx, '')
         acc = {'accessToken': os.getenv('TRAE_ACCESS_TOKEN%s' % idx, '').strip(),
                'refreshToken': rt,
-               'deviceId': os.getenv('TRAE_DEVICE_ID%s' % idx, '').strip(),
+               'DeviceID': os.getenv('TRAE_DEVICE_ID%s' % idx, '').strip(),
                'uid': os.getenv('TRAE_UID%s' % idx, '').strip(),
                'remark': {'name': nm} if nm else {}}
         acc['_name'] = acct_name(acc, '账号%d' % i)
@@ -1106,8 +1150,8 @@ def _local_ide_account():
         if keys:
             acc['deviceKeyPem'] = keys['privateKeyPem']
             acc['devicePubPem'] = keys['publicKeyPem']
-            acc['deviceId'] = acc.get('deviceId') or keys['deviceId']
-            acc['machineId'] = acc.get('machineId') or keys.get('machineId', '')
+            acc['DeviceID'] = acc.get('DeviceID') or keys['DeviceID']
+            acc['MachineID'] = acc.get('MachineID') or keys.get('MachineID', '')
         return acc
     except Exception:
         return None
@@ -1119,12 +1163,16 @@ def _prefer_local_ide(accounts):
     if not loc:
         return accounts
     uid = loc['uid']
+    if uid in _skipped_uids():
+        print('⏭️  [忽略] 本机客户端账号 %s 已标记 skip，本轮不参与签到'
+              % (loc.get('_name') or uid))
+        return accounts
     for a in accounts:
         if str(a.get('uid') or '').strip() != uid:
             continue
         a['accessToken'] = loc['accessToken']
         a['refreshToken'] = loc['refreshToken'] or a.get('refreshToken')
-        for k in ('deviceId', 'deviceKeyPem', 'devicePubPem', 'machineId'):
+        for k in ('DeviceID', 'deviceKeyPem', 'devicePubPem', 'MachineID'):
             if loc.get(k):
                 a[k] = loc[k]
         rem = _remark_of(a, create=True)
@@ -1156,8 +1204,13 @@ def _load_local_json_accounts():
         print('⚠️  [!trae.json] 结构不是数组或 {"accounts":[...]}（回退环境变量）', file=sys.stderr)
         return None
     accounts = []
+    skipped = 0
     for i, raw in enumerate(data):
         if not isinstance(raw, dict):
+            continue
+        if _is_skipped(raw):
+            print('⏭️  [忽略] %s 已标记 skip，本轮跳过' % acct_name(raw, '账号%d' % (i + 1)))
+            skipped += 1
             continue
         try:
             accounts.append(build_account(raw, acct_name(raw, '账号%d' % (i + 1))))
@@ -1166,7 +1219,8 @@ def _load_local_json_accounts():
     if not accounts:
         print('⚠️  [!trae.json] 中无可用账号（回退环境变量）', file=sys.stderr)
         return None
-    print('📁 [凭据] 检测到同目录 !trae.json，共 %d 个账号（已忽略环境变量账号配置）' % len(accounts))
+    print('📁 [凭据] 检测到同目录 !trae.json，共 %d 个账号%s（已忽略环境变量账号配置）'
+          % (len(accounts), '，跳过 %d 个' % skipped if skipped else ''))
     return accounts
 
 
@@ -1235,11 +1289,11 @@ def load_accounts():
                 sys.exit(1)
             acc = {'accessToken': access_token,
                    'refreshToken': refresh_token,
-                   'deviceId': os.getenv('TRAE_DEVICE_ID', ''),
+                   'DeviceID': os.getenv('TRAE_DEVICE_ID', ''),
                    'uid': os.getenv('TRAE_UID', ''),
                    'remark': ({'name': os.getenv('TRAE_NAME', '')}
                               if os.getenv('TRAE_NAME', '') else {})}
-        acc['deviceId'] = os.getenv('TRAE_DEVICE_ID', '')
+        acc['DeviceID'] = os.getenv('TRAE_DEVICE_ID', '')
         acc['_name'] = acct_name(acc, '环境变量账号')
         return [acc]
 
@@ -1283,7 +1337,7 @@ def claim_with_retry(acc, cache):
         tries = 1
     last = ('?', '')
     for attempt in range(1, tries + 1):
-        status, code, msg, points = claim(acc['accessToken'], acc.get('deviceId'))
+        status, code, msg, points = claim(acc['accessToken'], acc.get('DeviceID'))
         last = (code, msg)
         if code == 0:
             return True, code, msg, points
@@ -1341,7 +1395,7 @@ def _pack_expiry(packs, now=None):
 
 
 def credits_info(acc):
-    status, text = _post(EP_ENTITLE, ug_headers(acc['accessToken'], acc.get('deviceId')),
+    status, text = _post(EP_ENTITLE, ug_headers(acc['accessToken'], acc.get('DeviceID')),
                          '{"require_usage": true}', 15)
     try:
         d = json.loads(text)
@@ -1443,17 +1497,17 @@ def checkin_account(acc, cache):
             result['detail'] = msg
             return result
 
-    acc['deviceId'] = device_id_for(acc, acc.get('deviceId', ''))
-    print('📱 [设备号] %s: %s' % (name, acc['deviceId']))
+    acc['DeviceID'] = device_id_for(acc, acc.get('DeviceID', ''))
+    print('📱 [设备号] %s: %s' % (name, acc['DeviceID']))
     log_head('📡 %s 签到状态查询' % name)
 
-    checked_in, credits, enable, code, raw = status_of(acc['accessToken'], acc['deviceId'])
+    checked_in, credits, enable, code, raw = status_of(acc['accessToken'], acc['DeviceID'])
     if code in AUTH_FAIL_CODES and acc.get('refreshToken'):
         print('🔑 [刷新] 检测到 code=%s 鉴权失败，尝试刷新 token ...' % code)
         ok, msg = ensure_token(acc, cache)
         if ok:
             print('✅ [刷新] token 已更新')
-            checked_in, credits, enable, code, raw = status_of(acc['accessToken'], acc['deviceId'])
+            checked_in, credits, enable, code, raw = status_of(acc['accessToken'], acc['DeviceID'])
         else:
             print('❌ [刷新] 失败: %s' % msg)
     print('📊 [状态] 今日已签: %s   积分: %s   开放: %s' % (checked_in, credits, enable))
@@ -1504,7 +1558,7 @@ def checkin_account(acc, cache):
     if ok:
         confirmed = False
         if os.getenv('TRAE_VERIFY_CLAIM', '1').strip() != '0':
-            checked_after, _, _, code_after, _ = status_of(acc['accessToken'], acc['deviceId'])
+            checked_after, _, _, code_after, _ = status_of(acc['accessToken'], acc['DeviceID'])
             confirmed = checked_after is True
             if not confirmed:
                 result['icon'] = '⏳'
@@ -1524,7 +1578,7 @@ def checkin_account(acc, cache):
             result['credits'] = pts
             result['detail'] = '签到成功%s，当前余额 %s' % (gain, _fmt(pts))
         else:
-            _, credits_after, _, _, _ = status_of(acc['accessToken'], acc['deviceId'])
+            _, credits_after, _, _, _ = status_of(acc['accessToken'], acc['DeviceID'])
             result['credits'] = credits_after if credits_after is not None else credits
             result['detail'] = '签到成功（已回查确认），积分 %s → %s' % (credits, _fmt(result['credits']))
         result['detail'] = _with_expire(result['detail'], result['expire'])
@@ -1532,7 +1586,7 @@ def checkin_account(acc, cache):
     elif code == ALREADY_CODE:
         # 9095 只说明「当前设备今日已签到」，可能是别的账号用掉了；
         # 必须回查本账号的 checked_in，否则会把没过签的账号误记成已签到、当天再也不重试。
-        checked_now, _, _, _, _ = status_of(acc['accessToken'], acc['deviceId'])
+        checked_now, _, _, _, _ = status_of(acc['accessToken'], acc['DeviceID'])
         if checked_now:
             info = credits_info(acc)
             result['icon'] = '☑️'
@@ -1569,17 +1623,17 @@ def _fmt(v):
         return str(v)
 
 
-def _expire_text(exp):
-    """积分到期信息 → 北京时间（金额，剩余天数）。"""
+def _expire_cols(exp):
+    """积分到期信息 → (北京时间, 金额文本, 剩余天数文本)；无效时返回 None。"""
     if not exp:
-        return ''
+        return None
     try:
         ts = int(exp.get('ts') if isinstance(exp, dict) else exp)
     except Exception:
-        return ''
+        return None
     left = ts - int(time.time())
     if left <= 0:
-        return ''
+        return None
     when = time.strftime('%Y-%m-%d %H:%M', time.gmtime(ts + 8 * 3600))
     if left >= 86400:
         left_s = '%d 天后' % (left // 86400)
@@ -1588,14 +1642,50 @@ def _expire_text(exp):
     else:
         left_s = '不到 1 小时'
     amount = exp.get('amount') if isinstance(exp, dict) else None
-    if amount is None:
+    return when, (_fmt(amount) if amount is not None else None), left_s
+
+
+def _expire_text(exp):
+    """积分到期信息 → 北京时间（金额，剩余天数）。"""
+    cols = _expire_cols(exp)
+    if not cols:
+        return ''
+    when, amt_s, left_s = cols
+    if amt_s is None:
         return '%s（%s）' % (when, left_s)
-    return '%s（%s 积分，%s）' % (when, _fmt(amount), left_s)
+    return '%s（%s 积分，%s）' % (when, amt_s, left_s)
 
 
 def _with_expire(detail, exp):
     t = _expire_text(exp)
     return detail + ('；最近过期 %s' % t if t else '')
+
+
+def _dw(s):
+    """终端显示宽度：东亚宽/全角字符按 2 列计。"""
+    return sum(2 if unicodedata.east_asian_width(c) in ('W', 'F', 'A') else 1 for c in str(s))
+
+
+def _pad(s, width, right=False):
+    s = str(s)
+    fill = ' ' * max(0, width - _dw(s))
+    return fill + s if right else s + fill
+
+
+def _short_name(name, limit=13):
+    s = str(name or '')
+    return s if len(s) <= limit else s[:limit - 1] + '…'
+
+
+def _name_phone(a):
+    """账号 → (纯用户名, 手机号)；用户名不含手机号，便于按列对齐。"""
+    rem = a.get('remark') if isinstance(a.get('remark'), dict) else {}
+    name = str(rem.get('name') or '').strip()
+    phone = str(rem.get('phone') or rem.get('phoneMasked') or '').strip()
+    if not name:
+        uid = str(a.get('uid') or '').strip()
+        name = 'uid:%s' % uid if uid else '账号'
+    return name, phone
 
 
 # ══════════════════ 主流程 ══════════════════
@@ -1615,6 +1705,7 @@ def main():
     state = load_state()
     expiry_on = os.getenv('TRAE_EXPIRY', '1').strip() != '0'
     expiry_queries = 0
+    name_w = max([_dw(_short_name(_name_phone(a)[0])) for a in accounts] or [0])
     for acc in accounts:
         key = _acct_key(acc)
         rec = (state.get('done') or {}).get(key)
@@ -1636,9 +1727,17 @@ def main():
             results.append({'name': name, 'uid': acc.get('uid', '-'), 'icon': '☑️',
                             'status': '已签到', 'credits': credits, 'expire': exp,
                             'detail': detail})
-            line = '☑️  [%s] 今日已签到' % name
-            if exp:
-                line += '；最近过期 %s' % _expire_text(exp)
+            dname, phone = _name_phone(acc)
+            cols = _expire_cols(exp)
+            when, amt_s, left_s = cols if cols else ('—', '—', '—')
+            total_s = _fmt(credits) if isinstance(credits, (int, float)) else '—'
+            line = '☑️ [%s %s]今日已签到 最近过期 %s(%s 积分,%s)总%s' % (
+                _pad(_short_name(dname), name_w), _pad(phone, 12), when,
+                _pad(amt_s or '—', 7, right=True), _pad(left_s, 7, right=True),
+                _pad(total_s, 9, right=True))
+            machine = str(acc.get('machine') or '').strip()
+            if machine:
+                line += ' ' + machine
             print(line)
         else:
             left = cooldown_left(key)

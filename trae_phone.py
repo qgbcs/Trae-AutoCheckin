@@ -270,7 +270,7 @@ def probe(accounts, online=True):
         st, res = fetch_checklogin(tok)
         keys = ', '.join(sorted(res.keys())) if isinstance(res, dict) else '-'
         print('   ③ CheckLogin       → http=%s 字段=%s（无手机号）' % (st, keys))
-        st, res = fetch_icube(tok, a.get('uid') or '', a.get('deviceId') or '')
+        st, res = fetch_icube(tok, a.get('uid') or '', a.get('DeviceID') or '')
         print('   ④ icube/api/v1/user → http=%s %s'
               % (st, json.dumps(res.get('data') if isinstance(res, dict) else res, ensure_ascii=False)[:120]))
     print('\n结论：接口侧拿不到全号；本地凭据与日志也只存掩码。')
