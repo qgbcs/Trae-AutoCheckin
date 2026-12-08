@@ -12,7 +12,7 @@ TRAE_TOKEN_CACHE         缓存文件路径（可选）
 TRAE_ACCOUNT_DIR         账号 JSON 目录（可选，回写轮换后的 refreshToken）
 TRAE_DEVICE_KEY_PEM      设备 ECDSA 私钥
 TRAE_DEVICE_PUB_PEM      设备 ECDSA 公钥
-TRAE_MACHINE_ID          设备 machineId
+TRAE_MACHINE_ID          设备 MachineID
 TRAE_DEVICE_ID           设备号
 TRAE_CLIENT_ID           客户端 ID 覆盖
 TRAE_STORAGE_PATH        storage.json 路径覆盖
@@ -290,7 +290,7 @@ def env_device_keys():
     did = os.getenv('TRAE_DEVICE_ID', '').strip()
     mid = os.getenv('TRAE_MACHINE_ID', '').strip()
     if priv and pub and did:
-        return {'deviceId': did, 'privateKeyPem': priv, 'publicKeyPem': pub, 'machineId': mid}
+        return {'DeviceID': did, 'privateKeyPem': priv, 'publicKeyPem': pub, 'MachineID': mid}
     return None
 
 
@@ -300,9 +300,9 @@ def device_proof(path, refresh_token, keys, client_id=None, platform_code='IDE_P
     canonical = '\n'.join(['POST', path, client_id or ClientID, refresh_token, str(ts), nonce])
     proof = {'Timestamp': ts, 'Nonce': nonce,
              'Signature': ec_sign(keys['privateKeyPem'], canonical.encode('utf-8'))}
-    info = {'DeviceID': keys.get('deviceId') or '', 'MachineID': keys.get('machineId') or '',
+    info = {'DeviceID': keys.get('DeviceID') or '', 'MachineID': keys.get('MachineID') or '',
             'PlatformCode': platform_code, 'DeviceType': 'PC',
-            'DeviceName': (keys.get('deviceName')
+            'DeviceName': (keys.get('DeviceName')
                            or os.getenv('TRAE_DEVICE_NAME', '').strip() or platform.node() or 'PC'),
             'DeviceModel': os.getenv('TRAE_DEVICE_MODEL', '').strip(),
             'ClientVersion': IdeVersion, 'DevicePublicKey': keys['publicKeyPem'],
@@ -335,6 +335,11 @@ def refresh(refresh_token, keys=None):
                 break
         else:
             status, text = last or (status, text)
+        if status >= 400 or status < 0:
+            # 设备证明与 token 绑定的设备不一致（20403）时，旧版接口不校验 DeviceProof，仍可续期
+            st2, tx2 = exchange_legacy(refresh_token)
+            if st2 < 400:
+                status, text = st2, tx2
     else:
         body = json.dumps({'ClientID': ClientID, 'RefreshToken': refresh_token, 'ClientSecret': '-', 'UserID': ''})
         status, text = _post(EP_EXCHANGE, {'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': UA}, body)
@@ -345,6 +350,17 @@ def refresh(refresh_token, keys=None):
         return res.get('Token'), res.get('RefreshToken'), 'ok'
     except Exception as e:
         return None, None, 'parse refresh: %s %s' % (e, text[:200])
+
+
+def exchange_legacy(refresh_token):
+    """旧版无设备证明的 ExchangeToken：设备证明 20403 时的兜底续期路径。"""
+    status, text = -1, 'no attempt'
+    for cid in (ClientIDIde, ClientID):
+        body = json.dumps({'ClientID': cid, 'RefreshToken': refresh_token, 'ClientSecret': '-', 'UserID': ''})
+        status, text = _post(EP_EXCHANGE, {'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': UA}, body)
+        if status < 400:
+            break
+    return status, text
 
 
 def explain_refresh_err(text):
@@ -492,7 +508,7 @@ def persist_local_json(uid, new_at, new_rt, seed_rt=''):
 
 
 def get_token(idx, rt_env, did_env, cache, force_refresh=False, keys=None, at_env='', uid=''):
-    # 优先使用显式传入的设备号（!trae.json 的 deviceId / TRAE_DEVICE_ID）
+    # 优先使用显式传入的设备号（!trae.json 的 DeviceID / TRAE_DEVICE_ID）
     did = did_env or local_device_id() or stable_device_id(rt_env)
     uid = (uid or _jwt_uid(at_env) or '').strip()
     ent, found_key = _lookup_cache(cache, str(idx), uid, at_env)
@@ -685,7 +701,7 @@ def _local_ide_credential():
         if not (at and uid):
             return None
         acct = o.get('account') if isinstance(o.get('account'), dict) else {}
-        did = str(blob.get('did') or '').strip()
+        did = str(blob.get('DeviceID') or '').strip()
         keys = None
         if did and blob.get('device'):
             try:
@@ -693,11 +709,11 @@ def _local_ide_credential():
                 priv = norm_pem(dev.get('privateKeyPEM') or '')
                 pub = norm_pem(dev.get('publicKeyPEM') or '')
                 if priv and pub:
-                    keys = {'deviceId': did, 'privateKeyPem': priv, 'publicKeyPem': pub,
-                            'machineId': str(blob.get('machineId') or '').strip()}
+                    keys = {'DeviceID': did, 'privateKeyPem': priv, 'publicKeyPem': pub,
+                            'MachineID': str(blob.get('MachineID') or '').strip()}
             except Exception:
                 keys = None
-        return {'uid': uid, 'accessToken': at, 'refreshToken': rt, 'deviceId': did, 'keys': keys,
+        return {'uid': uid, 'accessToken': at, 'refreshToken': rt, 'DeviceID': did, 'keys': keys,
                 'name': str(acct.get('username') or '').strip(),
                 'phone': str(acct.get('nonPlainTextMobile') or '').strip(),
                 'storage': str(blob.get('storage') or '')}
@@ -716,11 +732,11 @@ def _merge_local_ide(accounts):
     _LOCAL_IDE[uid] = {'name': loc['name'], 'phone': loc['phone']}
     for i, (idx, rt, did, _label, keys, at_env, auid) in enumerate(accounts):
         if auid == uid or (not auid and _jwt_uid(at_env) == uid):
-            accounts[i] = (idx, loc['refreshToken'] or rt, loc['deviceId'] or did, label,
+            accounts[i] = (idx, loc['refreshToken'] or rt, loc['DeviceID'] or did, label,
                            loc['keys'] or keys, loc['accessToken'], uid)
             print('🖥️  [本机] %s 使用 Trae 客户端当前登录态' % label)
             return accounts
-    accounts.append((len(accounts) + 1, loc['refreshToken'], loc['deviceId'], label,
+    accounts.append((len(accounts) + 1, loc['refreshToken'], loc['DeviceID'], label,
                      loc['keys'], loc['accessToken'], uid))
     print('🖥️  [本机] 追加 Trae 客户端当前登录账号 %s' % label)
     return accounts
@@ -756,7 +772,7 @@ def _accounts_from_local_json():
             continue
         idx = i + 1
         label = acct_name(a, '账号%d' % idx)
-        did = (a.get('deviceId') or '').strip()
+        did = (a.get('DeviceID') or '').strip()
         at = (a.get('accessToken') or '').strip()
         uid = str(a.get('uid') or '').strip()
         # 每个账号若自带设备密钥，也可用
@@ -764,9 +780,9 @@ def _accounts_from_local_json():
         pub = norm_pem(a.get('devicePubPem', ''))
         keys = None
         if priv and pub and did:
-            keys = {'deviceId': did, 'privateKeyPem': priv, 'publicKeyPem': pub,
-                    'machineId': (a.get('machineId') or '').strip(),
-                    'deviceName': (a.get('deviceName') or '').strip()}
+            keys = {'DeviceID': did, 'privateKeyPem': priv, 'publicKeyPem': pub,
+                    'MachineID': (a.get('MachineID') or '').strip(),
+                    'DeviceName': (a.get('DeviceName') or '').strip()}
         accounts.append((idx, rt, did, label, keys, at, uid))
     if not accounts:
         print('⚠️  !trae.json 中无可用 refreshToken，尝试本机 Trae 登录态')
@@ -807,11 +823,11 @@ def load_accounts():
                 continue
             priv = norm_pem(a.get('deviceKeyPem', ''))
             pub = norm_pem(a.get('devicePubPem', ''))
-            did = a.get('deviceId', '').strip()
+            did = a.get('DeviceID', '').strip()
             keys = None
             if priv and pub and did:
-                keys = {'deviceId': did, 'privateKeyPem': priv, 'publicKeyPem': pub,
-                        'machineId': (a.get('machineId') or '').strip()}
+                keys = {'DeviceID': did, 'privateKeyPem': priv, 'publicKeyPem': pub,
+                        'MachineID': (a.get('MachineID') or '').strip()}
             accounts.append((idx, rt, did, label, keys, (a.get('accessToken') or '').strip(),
                              str(a.get('uid') or '').strip()))
         if accounts:

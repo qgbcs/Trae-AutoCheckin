@@ -107,7 +107,7 @@ python trae_get_token.py --export-keys
 | `TRAE_DEVICE_KEY_PEM` | 设备 ECDSA 私钥（PEM，换行已写成 `\n`，整行复制即可） |
 | `TRAE_DEVICE_PUB_PEM` | 设备 ECDSA 公钥（同上） |
 | `TRAE_DEVICE_ID` | 设备号（客户端注册的那串十进制数字，位数不固定，15/16 位都见过） |
-| `TRAE_MACHINE_ID` | 设备 machineId（建议一起填） |
+| `TRAE_MACHINE_ID` | 设备 MachineID（建议一起填） |
 
 > 💡 同机多账号共用同一套设备密钥（和桌面端行为一致），不用每个账号一份。
 > 脚本用的是**纯标准库 ECDSA P-256**，不需要装 cryptography。
@@ -137,16 +137,23 @@ Trae 客户端把登录凭据加密后存在（Windows）：
 python trae_sms_login.py            # 打开浏览器 → 完成登录 → 终端打印新 token
 python trae_sms_login.py --solo     # SOLO 产品线（默认 Trae/IDE 线）
 python trae_sms_login.py --no-open  # 只打印授权 URL，自己手动打开
+python trae_sms_login.py --mac 00:11:22:33:44:55   # 不装客户端：只给 MAC，其余身份全部自动算
+python trae_sms_login.py --mac 15111438298         # 任意 hex 串：不足 12 位末尾补 0（→ 15:11:14:38:29:80）
 python trae_sms_login.py --selftest # 离线自检（不联网、不占用端口）
 ```
+
+`--mac` 模式下不需要装 Trae 客户端：`MachineID = sha256(MAC)`、`DeviceID` 由 MAC 确定性派生
+（同一 MAC 每次相同），设备私钥固定；`--machine-key` 是 machines 键名与 `DeviceName`
+（默认当天日期，如 `20261127`）。登录成功后 `machines` 只写 `{DeviceName, mac}`，
+`MachineID` 等运行时自动计算。
 
 运行后会打印 `refreshToken` / `accessToken`，并按 uid 合并进同目录 `!trae.json`
 （只更新 `credential` 与 `remark` 的登录信息，保留原 `device` / `machine`）。
 需要单独导出时用 `-o 文件`。
 
-> ⚠️ 需要本机装过一次 Trae 客户端：脚本从它的 `storage.json` 取**设备身份**
-> （device_id / 公钥 / machineId），与授权 URL 同源；回调端口固定 `17388`，
-> 被占提示时先退出 Trae 客户端再跑。
+> ⚠️ 默认需要本机装过一次 Trae 客户端：脚本从它的 `storage.json` 取**设备身份**
+> （`DeviceID` / 公钥 / `MachineID`），与授权 URL 同源；回调端口固定 `17388`，
+> 被占提示时先退出 Trae 客户端再跑。没有客户端时改用 `--mac`（见上）。
 >
 > ✅ 好处：不再直连短信接口 —— 机房 / 代理 IP 也不触发风控滑块，
 > 验证码和滑块都由你在浏览器里正常完成，换取的是可直接续期的 refreshToken。
@@ -176,8 +183,8 @@ python trae_remote_creds.py --host lenovo --verify   # 写回 !trae.json 并查�
   "version": 3,
   "machines": {
     "lenovo": {
-      "hostname": "W10-20190109554",
-      "machineId": "7439a63f2cfab39210c5edee4213693ee939269836d29764b9342bf8340c6e8c",
+      "DeviceName": "W10-20190109554",
+      "mac": "3C:7C:3F:12:34:56",
       "repoPath": "C:\\test\\github\\multi_mqtt",
       "mqtt": [
         {"request_topic": "LENOVO_INVALID_03fe56", "k": "2**222", "mb": 6, "timeout": 20},
@@ -189,6 +196,7 @@ python trae_remote_creds.py --host lenovo --verify   # 写回 !trae.json 并查�
 ```
 
 - `machines` 的键是**机器名**，`accounts[].machine` 引用它；真实 MQTT topic 写在 `mqtt[].request_topic`。
+- 机器身份只需写 `mac`：`MachineID = sha256(小写冒号 MAC)` 由代码自动计算；也可以直接写 `MachineID`。
 - `mqtt` 是**通道列表**，顺序即优先级：前一个超时 / 异常 / `ok=False` 才试下一个，任一成功即返回。
 - 通道键名必须用 `client_mqtt` 的别名：`request_topic` / `reply_topic` / `k`（或 `private_key`）/
   `mb`（或 `min_broker_count`）/ `timeout` / `a` / `ts` / `badd`。写 `privateKey` / `minBrokerCount`
@@ -275,7 +283,7 @@ python trae_credit_monitor.py   # 查积分
 | `TRAE_DEVICE_BRAND` | ➖ | 设备品牌请求头（可选，默认不发，与桌面端 `device_model` 对应） |
 | `TRAE_DEVICE_KEY_PEM` | ✅ | **新版续期必需**：设备 ECDSA 私钥（`trae_get_token.py --export-keys` 导出） |
 | `TRAE_DEVICE_PUB_PEM` | ✅ | **新版续期必需**：设备 ECDSA 公钥（同上） |
-| `TRAE_MACHINE_ID` | ➖ | 设备 machineId（同一命令导出，建议一起填） |
+| `TRAE_MACHINE_ID` | ➖ | 设备 MachineID（同一命令导出，建议一起填） |
 | `TRAE_CLIENT_ID` | ➖ | 客户端 ClientID，默认已内置桌面端实测值 `ono9krqynydwx5`；换 Trae 版本后才需要改 |
 | `TRAE_DEVICE_NAME` | ➖ | 设备名（默认取主机名） |
 | `TRAE_DEVICE_MODEL` | ➖ | 设备型号（可选，默认不发） |
@@ -312,7 +320,7 @@ TRAE_ACCOUNT_DIR="/your/accounts/dir" python trae_get_token.py --accounts
 | `accessToken` | ➖ | 有就直接用，省一次续期；没有脚本自动换 |
 | `uid` | ➖ | 账号标识，用于日志和缓存键；不填会用 `name` 或序号 |
 | `name` | ➖ | 备注名，只影响日志显示 |
-| `deviceId` | ➖ | 16 位设备号；不填会自动生成并持久化 |
+| `DeviceID` | ➖ | 16 位设备号；不填会自动生成并持久化 |
 | `icubeAuth` | ➖ | 桌面端加密凭据串（自动解密，需 cryptography），可替代 refreshToken |
 | `storagePath` | ➖ | 直接给 `storage.json` 路径，脚本自己解密取 token |
 

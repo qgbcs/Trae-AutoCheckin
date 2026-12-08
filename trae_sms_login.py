@@ -21,21 +21,29 @@ Trae 网页登录取凭据（OAuth 版） · trae_sms_login.py
   • 强制续期项  AuthCode 兑换必须同时拿到 RefreshToken，缺了直接报错不落库
 
 🚀 使用方法
-  1. 本机装有 Trae 客户端并**登录过一次**（脚本要从它的 storage.json 取设备身份）
+  1. 有 Trae 客户端：登录过一次即可，脚本从 storage.json 取设备身份
+     无 Trae 客户端：用 --mac 指定网卡 MAC，脚本按 Trae 算法生成设备身份
   2. 运行：python trae_sms_login.py
   3. 在弹出的浏览器里完成登录 → 终端打印 refreshToken / accessToken
-  4. 把终端给出的 JSON 条目加进 TRAE_ACCOUNTS / 青龙环境变量
+  4. 结果自动按 uid 合并进同目录 !trae.json
 
+  python trae_sms_login.py --mac 00:11:22:33:44:55   # 无客户端，按 MAC 生成身份
+  python trae_sms_login.py --mac 15111438298         # 也支持任意 hex 串，不足 12 位末尾补 0
   python trae_sms_login.py --solo         # SOLO 产品线（TRAE SOLO 客户端）
   python trae_sms_login.py --no-open      # 只打印授权 URL，自己手动打开
   python trae_sms_login.py --timeout 600  # 等回调的秒数（默认 300）
   python trae_sms_login.py --selftest     # 离线自检（不联网、不占端口）
 
+  --mac 模式下：machines 键名、DeviceName 与登录请求的 DeviceName 统一取 --machine-key
+  （默认当天日期，如 20261127）；设备私钥固定为 multi_mqtt.get_standard_pem_bytes(1)，
+  DeviceID 由 MAC 确定性派生（同一 MAC 每次相同）。
+
 ⚠️ 注意
   • 回调端口**固定 17388**：官网靠探测这个端口判断「客户端在线」，
     换端口或端口被占都会导致页面卡在「认证中」——被占时先退出 Trae 客户端。
   • 回调只绑 127.0.0.1，不对外网开放；结果按 uid 合并进同目录 !trae.json
-    （只改 credential 与 remark 的登录信息，保留原 device / machine）。
+    （凭据与 remark 一定更新；device / machine 仅在本机 storage.json 身份时保留，
+    用 --mac 显式生成身份时会一并更新为新设备）。
     需要单独导出时用 -o 文件 或 TRAE_SMS_OUT 指定路径。
 ────────────────────────────────────────────────────────────
 """
@@ -230,7 +238,7 @@ def candidate_paths():
 
 
 def load_device_identity(storage_path=None):
-    """取设备身份：device_id / 公钥 / machineId。
+    """取设备身份：DeviceID / 公钥 / MachineID。
 
     优先级：环境变量（TRAE_DEVICE_ID + TRAE_DEVICE_PUB_PEM） > storage.json。
     授权 URL 的 device_id 与兑换请求体必须同源，所以这里只返回一份。
@@ -239,9 +247,12 @@ def load_device_identity(storage_path=None):
     env_pub = (os.environ.get("TRAE_DEVICE_PUB_PEM") or "").replace("\\n", "\n").strip()
     env_mid = (os.environ.get("TRAE_MACHINE_ID") or "").strip()
     env_key = (os.environ.get("TRAE_DEVICE_KEY_PEM") or "").replace("\\n", "\n").strip()
+    env_name = (os.environ.get("TRAE_DEVICE_NAME") or "").strip()
+    env_mkey = (os.environ.get("TRAE_MACHINE_KEY") or "").strip()
     if env_id and env_pub:
-        return {"device_id": env_id, "public_key": env_pub, "private_key": env_key,
-                "machine_id": env_mid, "from": "env"}
+        return {"DeviceID": env_id, "public_key": env_pub, "private_key": env_key,
+                "MachineID": env_mid, "DeviceName": env_name, "machine_key": env_mkey,
+                "from": "env"}
     paths = [storage_path] if storage_path else list(candidate_paths())
     for p in paths:
         try:
@@ -266,10 +277,71 @@ def load_device_identity(storage_path=None):
             continue
         pub = (dev.get("publicKeyPEM") or "").strip()
         if pub:
-            return {"device_id": did, "public_key": pub,
+            return {"DeviceID": did, "public_key": pub,
                     "private_key": (dev.get("privateKeyPEM") or "").strip(),
-                    "machine_id": (s.get("telemetry.machineId") or "").strip(), "from": p}
+                    "MachineID": (s.get("telemetry.machineId") or "").strip(),
+                    "DeviceName": (dev.get("deviceName") or "").strip(),
+                    "machine_key": "", "from": p}
     return None
+
+
+# get_standard_pem_bytes(1) 的固定值（secexp=1 的 P-256），有 multi_mqtt 时优先用它
+_STD_KEY_PEM = """-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABoAoGCCqGSM49AwEHoUQDQgAE
+axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li/hp/m47n60p8D54WK84zV2sxXs7L
+tkBoN79R9Q==
+-----END EC PRIVATE KEY-----
+"""
+_STD_PUB_PEM = """-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt
+6zOg9KE5RdiYwpZP40Li/hp/m47n60p8D54WK84zV2sxXs7LtkBoN79R9Q==
+-----END PUBLIC KEY-----
+"""
+_BAD_MACS = {"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "ac:de:48:00:11:22"}
+
+
+def normalize_mac(mac):
+    """把任意 hex 串规范成 6 字节 MAC。
+
+    只保留 hex 字符（忽略 : - 空格等分隔符），不足 12 位在末尾补 0，
+    超长取前 12 位，最后输出 15:11:14:38:29:80 这种小写冒号格式。
+    """
+    hexs = "".join(c for c in str(mac or "").lower() if c in "0123456789abcdef")
+    if not hexs:
+        raise ValueError("MAC 非法: %s" % mac)
+    hexs = (hexs + "0" * 12)[:12]
+    return ":".join(hexs[i:i + 2] for i in range(0, 12, 2))
+
+
+def device_identity_from_mac(mac, machine_key=""):
+    """按 Trae 算法用 MAC 生成设备身份（无需安装 Trae）。
+
+    MachineID = sha256(小写冒号 MAC)；设备私钥固定；DeviceID 由 MAC 确定性派生 16 位十进制。
+    machine_key 同时作为 machines 键名、DeviceName 与登录请求的 DeviceName，
+    为空时取当天日期（如 20261127）。
+    """
+    mac = normalize_mac(mac)
+    if mac in _BAD_MACS:
+        raise ValueError("MAC 非法: %s" % mac)
+    private_key = _STD_KEY_PEM
+    try:
+        import multi_mqtt
+        pem = multi_mqtt.get_standard_pem_bytes(1)
+        private_key = pem.decode() if isinstance(pem, (bytes, bytearray)) else str(pem)
+    except Exception:
+        pass
+    mkey = (machine_key or "").strip() or time.strftime("%Y%m%d")
+    # DeviceID 由 MAC 确定性派生：16 位十进制（首位非 0），同一 MAC 永远得到同一个值
+    digest = hashlib.sha256(("trae-device:" + mac).encode()).digest()
+    DeviceID = str(10 ** 15 + int.from_bytes(digest[:8], "big") % (9 * 10 ** 15))
+    return {"DeviceID": DeviceID,
+            "public_key": _STD_PUB_PEM.strip(),
+            "private_key": private_key.strip(),
+            "MachineID": hashlib.sha256(mac.encode()).hexdigest(),
+            "DeviceName": mkey,
+            "machine_key": mkey,
+            "mac": mac,
+            "from": "mac"}
 
 
 # ══════════════════ 客户端侧事实（URL 与请求体共用同一份） ══════════════════
@@ -280,16 +352,16 @@ def system_facts():
         "device_model": (os.environ.get("TRAE_DEVICE_MODEL") or "").strip(),
         "device_manufacturer": (os.environ.get("TRAE_DEVICE_BRAND") or "").strip(),
         "cpu_brand": (os.environ.get("TRAE_DEVICE_CPU") or "").strip() or (platform.processor() or ""),
-        "device_name": (os.environ.get("TRAE_DEVICE_NAME") or "").strip() or platform.node() or "",
+        "DeviceName": (os.environ.get("TRAE_DEVICE_NAME") or "").strip() or platform.node() or "",
     }
 
 
 def machine_id_of(dev):
-    """machineId 缺失时的兜底：由 device_id 派生一个稳定值（URL 与请求体同源）。"""
-    mid = (dev.get("machine_id") or "").strip()
+    """MachineID 缺失时的兜底：由 DeviceID 派生一个稳定值（URL 与请求体同源）。"""
+    mid = (dev.get("MachineID") or "").strip()
     if mid:
         return mid
-    return hashlib.sha256(("trae-oauth-machine:" + dev["device_id"]).encode()).hexdigest()[:32]
+    return hashlib.sha256(("trae-oauth-machine:" + dev["DeviceID"]).encode()).hexdigest()[:32]
 
 
 def app_versions():
@@ -320,8 +392,8 @@ def build_authorize_url(line, dev, sysf, port, trace_id, code_challenge):
         ("login_trace_id", trace_id),
         ("auth_callback_url", callback),
         ("machine_id", machine_id_of(dev)),
-        ("device_id", dev["device_id"]),
-        ("x_device_id", dev["device_id"]),
+        ("device_id", dev["DeviceID"]),
+        ("x_device_id", dev["DeviceID"]),
         ("x_machine_id", machine_id_of(dev)),
         ("x_device_brand", sysf["device_model"]),
         ("x_device_type", sysf["os_name"]),
@@ -428,6 +500,26 @@ def _post_json(url, headers, payload, timeout=30):
         return -1, "请求异常: %s" % e
 
 
+def fetch_phone_mask(access_token, timeout=10):
+    """GetUserInfo 取手机号掩码（服务端只给 137******20 这种）；失败返回空串，不影响登录。"""
+    token = str(access_token or "").strip()
+    if not token:
+        return ""
+    app_version, _ = app_versions()
+    req = urllib.request.Request(
+        ACCOUNT_BASE + "/cloudide/api/v3/trae/GetUserInfo",
+        data=json.dumps({"ReqSource": "IDE", "IDEVersion": app_version}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-cloudide-token": token,
+                 "User-Agent": "Trae/%s" % app_version},
+        method="POST")
+    try:
+        with _OPENER.open(req, timeout=timeout) as r:
+            info = (json.loads(r.read().decode("utf-8", "replace")) or {}).get("Result") or {}
+        return str(info.get("NonPlainTextMobile") or "").strip()
+    except Exception:
+        return ""
+
+
 def build_main_payload(client_id, auth_code, verifier, dev, sysf):
     app_version, _ = app_versions()
     return {
@@ -435,11 +527,11 @@ def build_main_payload(client_id, auth_code, verifier, dev, sysf):
         "AuthCode": auth_code,
         "CodeVerifier": verifier,
         "DeviceInfo": {
-            "DeviceID": dev["device_id"],
+            "DeviceID": dev["DeviceID"],
             "MachineID": machine_id_of(dev),
             "PlatformCode": LINES_CURRENT["platform"],
             "DeviceType": "PC",
-            "DeviceName": sysf["device_name"],
+            "DeviceName": sysf["DeviceName"],
             "DeviceModel": sysf["device_model"],
             "ClientVersion": app_version,
             "DevicePublicKey": dev["public_key"],
@@ -457,7 +549,7 @@ def build_legacy_payload(client_id, auth_code, verifier, dev, code_key):
         "ClientID": client_id,
         code_key: auth_code,
         "CodeVerifier": verifier,
-        "DeviceID": dev["device_id"],
+        "DeviceID": dev["DeviceID"],
         "PlatformCode": LINES_CURRENT["platform"],
     }
 
@@ -509,7 +601,7 @@ def try_exchange_variant(tag, url, payload, dev, platform, with_cloudide_token):
         "Content-Type": "application/json",
         "Accept": "*/*",
         "User-Agent": "Trae/%s" % app_version,
-        "x-device-id": dev["device_id"],
+        "x-device-id": dev["DeviceID"],
         "x-app-id": OAUTH_APP_ID,
         "x-platform-code": platform,
     }
@@ -696,7 +788,7 @@ def run_login(line, dev, sysf, args):
     print("╔" + "═" * 58 + "╗")
     print("║ 🤖 Trae 网页登录（OAuth） · %-30s║" % (cfg["label"],))
     print("╚" + "═" * 58 + "╝")
-    print("📱 设备身份: %s（来源: %s）" % (dev["device_id"], str(dev.get("from"))[:52]))
+    print("📱 设备身份: %s（来源: %s）" % (dev["DeviceID"], str(dev.get("from"))[:52]))
     print("🌐 授权 URL 已生成：")
     print("   " + url)
     print()
@@ -758,22 +850,30 @@ def run_login(line, dev, sysf, args):
 
     tokens = outcome["tokens"]
     cb = outcome["info"]
-    uid = cb["uid"] or jwt_uid(tokens["accessToken"])
+    # token 里的 uid 才是 Trae 账号身份（!trae.json / 签到都用它）；
+    # 回调 userInfo.UserID 在 doubao 绑定账号上可能是另一个 ID，不能优先用。
+    uid = jwt_uid(tokens["accessToken"]) or cb["uid"]
     name = cb["name"] or ("用户%s" % uid[-10:] if uid else "新账号")
+    mask = fetch_phone_mask(tokens["accessToken"])
+    remark = {"name": name}
+    if mask:
+        remark["phoneMasked"] = mask
     print()
     print("─" * 60)
     print("🎉 登录成功，凭证如下：")
     print("   账号 UID : %s" % (uid or "-"))
     print("   昵称     : %s" % (name or "-"))
+    if mask:
+        print("   手机号   : %s（服务端只给掩码）" % mask)
     if tokens["accessToken"]:
         print("   accessToken  = %s" % tokens["accessToken"])
     print("   refreshToken = %s" % tokens["refreshToken"])
     print("─" * 60)
     entry = {"accessToken": tokens["accessToken"], "refreshToken": tokens["refreshToken"],
-             "uid": uid, "remark": {"name": name}}
+             "uid": uid, "remark": remark}
     print("📋 可直接放进 TRAE_ACCOUNTS 的条目（把长 token 原样保留）：")
     print(json.dumps(entry, ensure_ascii=False, separators=(",", ":")))
-    return {"uid": uid, "remark": {"name": name}, "accessToken": tokens["accessToken"],
+    return {"uid": uid, "remark": remark, "accessToken": tokens["accessToken"],
             "refreshToken": tokens["refreshToken"]}
 
 
@@ -802,7 +902,7 @@ def merge_config(result, dev=None):
 
     只覆盖 credential 与 remark 的登录信息，原 device / machine 一律保留；
     uid 不存在时才新建账号（device 块用 storage.json 解出的设备身份，
-    machine 按 hostname 在 machines 里匹配，匹配不到留空）。
+    machine 按 DeviceName 在 machines 里匹配，匹配不到留空）。
     """
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
@@ -823,25 +923,59 @@ def merge_config(result, dev=None):
             acct = a
             break
     created = acct is None
-    if created:
-        host = platform.node()
-        machine = ""
-        machines = data.get("machines") if isinstance(data.get("machines"), dict) else {}
+    machines = data.get("machines")
+    if not isinstance(machines, dict):
+        machines = {}
+        data["machines"] = machines
+    # dev 来自 env/--mac 时视为"显式指定设备"：允许更新已有账号的 device/machine；
+    # 来自本机 storage.json 时只补 remark，避免把其它账号的设备覆盖成本机客户端。
+    explicit = bool(dev) and str(dev.get("from") or "") in ("env", "mac")
+    host = str((dev or {}).get("DeviceName") or "").strip() or platform.node()
+    mkey = str((dev or {}).get("machine_key") or "").strip()
+    if not mkey:
         for key, m in machines.items():
-            if isinstance(m, dict) and str(m.get("hostname") or "").strip() == host:
-                machine = key
+            if isinstance(m, dict) and str(m.get("DeviceName") or "").strip() == host:
+                mkey = key
                 break
-        acct = {"uid": uid, "machine": machine, "credential": {}, "remark": {}}
+    if (created or explicit) and host:
+        if not mkey:
+            mkey = host
+        ent = machines.get(mkey) if isinstance(machines.get(mkey), dict) else {}
+        ent["DeviceName"] = host
+        mac = str((dev or {}).get("mac") or "").strip()
+        if mac:
+            # --mac 身份：只存 MAC，MachineID 等运行时算
+            ent["mac"] = mac
+            ent.pop("MachineID", None)
+        else:
+            mid = str((dev or {}).get("MachineID") or "").strip()
+            if mid:
+                ent["MachineID"] = mid
+        machines[mkey] = ent
+    if created:
+        acct = {"uid": uid, "machine": mkey, "credential": {}, "remark": {}}
         if dev:
-            block = {"deviceId": str(dev.get("device_id") or "").strip(),
+            block = {"DeviceID": str(dev.get("DeviceID") or "").strip(),
                      "deviceKeyPem": str(dev.get("private_key") or "").strip(),
                      "devicePubPem": str(dev.get("public_key") or "").strip(),
-                     "machineId": str(dev.get("machine_id") or "").strip(),
-                     "deviceName": host}
+                     "MachineID": str(dev.get("MachineID") or "").strip(),
+                     "DeviceName": host}
             block = {k: v for k, v in block.items() if v}
             if block:
                 acct["device"] = block
         data["accounts"].append(acct)
+    elif explicit:
+        if mkey:
+            acct["machine"] = mkey
+        if dev.get("DeviceID") and dev.get("public_key"):
+            block = {"DeviceID": str(dev.get("DeviceID") or "").strip(),
+                     "deviceKeyPem": str(dev.get("private_key") or "").strip(),
+                     "devicePubPem": str(dev.get("public_key") or "").strip(),
+                     "MachineID": str(dev.get("MachineID") or "").strip(),
+                     "DeviceName": host}
+            block = {k: v for k, v in block.items() if v}
+            if block:
+                acct["device"] = block
     cred = acct.get("credential")
     if not isinstance(cred, dict):
         cred = {}
@@ -857,6 +991,9 @@ def merge_config(result, dev=None):
     name = str((result.get("remark") or {}).get("name") or "").strip()
     if name and (created or not str(rem.get("name") or "").strip()):
         rem["name"] = name
+    mask = str((result.get("remark") or {}).get("phoneMasked") or "").strip()
+    if mask and rem.get("phoneMasked") != mask:
+        rem["phoneMasked"] = mask
     exp = jwt_exp(str(cred.get("accessToken") or ""))
     if exp:
         rem["tokenExpiresAt"] = _bj_text(exp)
@@ -905,7 +1042,7 @@ def selftest():
     cb = parse_callback(q)
     assert cb["auth_code"] == "abc" and cb["uid"] == "123" and cb["trace"] == "deadbeef", "回调解析失败"
     assert has_credential_marker(q) and not has_credential_marker(parse_query("")), "探测判别失败"
-    dev = {"device_id": "1234567890123456", "machine_id": "abcd", "public_key": "K"}
+    dev = {"DeviceID": "1234567890123456", "MachineID": "abcd", "public_key": "K"}
     sysf = system_facts()
     u1 = build_authorize_url("trae", dev, sysf, CALLBACK_PORT, "t", "c")
     u2 = build_authorize_url("solo", dev, sysf, CALLBACK_PORT, "t", "c")
@@ -924,6 +1061,9 @@ def main(argv=None):
     ap.add_argument("--no-open", action="store_true", help="不自动打开浏览器，只打印授权 URL")
     ap.add_argument("--timeout", type=int, default=LOGIN_TIMEOUT, help="等待回调的秒数（默认 300）")
     ap.add_argument("--storage", help="指定客户端 storage.json 路径（默认自动探测）")
+    ap.add_argument("--mac", help="无 Trae 客户端时，用该 MAC 生成设备身份（支持任意 hex 串，不足 12 位末尾补 0，如 15:11:14:38:29:80）")
+    ap.add_argument("--machine-key", default="",
+                    help="--mac 模式下的 machines 键名与 DeviceName（默认当天日期，如 20261127）")
     ap.add_argument("-o", "--out", help="显式导出到单独文件（默认按 uid 合并进同目录 !trae.json）")
     ap.add_argument("--selftest", action="store_true", help="离线自检，不联网、不占用端口")
     args = ap.parse_args(argv)
@@ -933,13 +1073,27 @@ def main(argv=None):
         return 0
 
     line = "solo" if args.solo else "trae"
-    dev = load_device_identity(args.storage)
+    if args.mac:
+        try:
+            dev = device_identity_from_mac(args.mac, args.machine_key)
+        except ValueError as e:
+            print("❌ %s" % e)
+            return 1
+        print("🧬 DeviceID=%s MachineID=%s DeviceName=%s machine=%s" %
+              (dev["DeviceID"], dev["MachineID"][:16] + "…",
+               dev["DeviceName"], dev["machine_key"]))
+    else:
+        dev = load_device_identity(args.storage)
     if not dev:
-        print("❌ 没找到设备身份（客户端 storage.json 里的 icube-dc 设备密钥）。")
+        print("❌ 没找到设备身份（客户端 storage.json，或未指定 --mac）。")
         print("   → 请先安装并登录一次 Trae 客户端；")
+        print("   → 或加 --mac 00:11:22:33:44:55 按网卡 MAC 生成设备身份；")
         print("   → 或手动指定：TRAE_DEVICE_ID=… TRAE_DEVICE_PUB_PEM=… TRAE_MACHINE_ID=… 再运行。")
         return 1
     sysf = system_facts()
+    # --mac / env 显式身份：登录请求的 DeviceName 用该身份的值，而不是本机 hostname
+    if str(dev.get("from") or "") in ("mac", "env") and dev.get("DeviceName"):
+        sysf["DeviceName"] = dev["DeviceName"]
 
     while True:
         result = run_login(line, dev, sysf, args)
