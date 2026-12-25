@@ -216,7 +216,7 @@ python trae_remote_creds.py --host lenovo --verify   # 写回 !trae.json 并查�
 在青龙「定时任务」里新建一条任务，命令填：
 
 ```bash
-ql repo "https://github.com/L0NE-6/Trae-AutoCheckin.git" "trae_checkin.py|trae_credit_monitor.py" "" "" "main"
+ql repo "https://github.com/L0NE-6/Trae-AutoCheckin.git" "trae_.*\.py" "" "" "main"
 ```
 
 手动执行一次，脚本就会拉到 `/ql/repo/Trae-AutoCheckin/` 下，之后每次执行都会自动更新到最新版。
@@ -224,9 +224,13 @@ ql repo "https://github.com/L0NE-6/Trae-AutoCheckin.git" "trae_checkin.py|trae_c
 **② 手动放置（不想用订阅时）**
 
 ```bash
-# 把两个脚本放入青龙 scripts 目录
+# 主脚本 + 它们依赖的公共模块必须放在同一个目录
 /ql/data/scripts/trae_checkin.py
 /ql/data/scripts/trae_credit_monitor.py
+/ql/data/scripts/trae_crypto.py        # storage.json AES 加解密 + ECDSA 签名
+/ql/data/scripts/trae_api.py           # HTTP / DeviceProof / 续期 / 积分
+/ql/data/scripts/trae_accounts.py      # !trae.json 账号、设备身份、token 缓存
+/ql/data/scripts/trae_view.py          # 终端列宽对齐与到期展示
 ```
 
 **③ 添加环境变量**

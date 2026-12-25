@@ -244,7 +244,7 @@ def show(accounts, online=True):
         phone = str(rem.get('phone') or '').strip()
         if phone:
             ok, why = phone_ok(phone, mask)
-            verdict = '✅' if ok else '❌ %s' % why
+            verdict = '[OK]' if ok else '[X] %s' % why
         else:
             verdict = '-'
         print('%-18s %-14s %-16s %-16s %-8s'
@@ -294,7 +294,7 @@ def main():
     try:
         cfg_all = trc.load_config(args.config)
     except Exception as e:
-        print('❌ 读取配置失败: %s' % e)
+        print('[X] 读取配置失败: %s' % e)
         return 2
     accounts, machines = cfg_all['accounts'], cfg_all['machines']
     online = not args.no_net
@@ -308,7 +308,7 @@ def main():
                 target = a
                 break
         if target is None:
-            print('❌ 找不到 uid=%s' % uid)
+            print('[X] 找不到 uid=%s' % uid)
             return 2
         rem = trc.rem_of(target)
         mask = str(rem.get('phoneMasked') or '').strip()
@@ -316,17 +316,17 @@ def main():
             mask = fetch_mask(target.get('accessToken'))
         ok, why = phone_ok(phone, mask)
         if not ok and not args.force:
-            print('❌ %s：%s（确认无误可加 --force）' % (phone, why))
+            print('[X] %s：%s（确认无误可加 --force）' % (phone, why))
             return 1
         rem['phone'] = phone
         rem['phoneMasked'] = mask or rem.get('phoneMasked') or ''
         rem['phoneSetAt'] = trc.fmt_ts(int(time.time()))
         rem['phoneSource'] = 'manual'
         changed = True
-        print('✅ %s uid=%s 记录全号 %s（%s）' % (trc.acct_name(target), uid, phone, why))
+        print('[OK] %s uid=%s 记录全号 %s（%s）' % (trc.acct_name(target), uid, phone, why))
         if not args.dry_run:
             trc.save_items(args.config, accounts)
-            print('💾 已写回 %s' % args.config)
+            print('[SAVE] 已写回 %s' % args.config)
         else:
             print('--dry-run：未写文件')
         return 0
@@ -356,7 +356,7 @@ def main():
             bad += 0 if ok else 1
             print('  %s uid=%s phone=%s mask=%s → %s'
                   % (trc.acct_name(a), a.get('uid') or '-', phone, mask or '-',
-                     '✅ ' + why if ok else '❌ ' + why))
+                     '[OK] ' + why if ok else '[X] ' + why))
         if changed or online:
             if not args.dry_run:
                 trc.save_items(args.config, accounts)
@@ -378,7 +378,7 @@ def main():
         print('掩码: %s' % ', '.join(masks) if masks else '掩码: (无)')
         hits = scan_text_roots(log_roots(), masks) + scan_state_vscdb(masks)
         for h in hits:
-            print('  ✅ %s ← %s（掩码 %s）' % (h['phone'], h['file'], h['mask']))
+            print('  [OK] %s ← %s（掩码 %s）' % (h['phone'], h['file'], h['mask']))
         if not hits:
             print('  (未找到) Trae 日志/state.vscdb 里只有掩码，没有匹配的全号')
         if online and not args.dry_run:
@@ -390,16 +390,16 @@ def main():
         if want.startswith('mqtt:'):
             want = want[5:]
         if not want:
-            print('❌ --scan-remote 需要机器名或通道 request_topic')
+            print('[X] --scan-remote 需要机器名或通道 request_topic')
             return 2
         topic = trc.find_machine(machines, want)
         if not topic:
-            print('❌ 未匹配到机器 %s（可用: %s）'
+            print('[X] 未匹配到机器 %s（可用: %s）'
                   % (want, ', '.join(sorted(machines))))
             return 2
         targets = [a for a in accounts if str(a.get('machine') or '').strip() == topic]
         if not targets:
-            print('❌ 没有 machine=%s 的账号（可用: %s）'
+            print('[X] 没有 machine=%s 的账号（可用: %s）'
                   % (topic, ', '.join(sorted({str(a.get('machine') or '').strip()
                                               for a in accounts if a.get('machine')}) )))
             return 2
@@ -415,7 +415,7 @@ def main():
                 masks.append(m)
         machine_cfg = machines.get(topic) or {}
         if not trc.mqtt_channels(machine_cfg):
-            print('❌ machines.%s 没有配 mqtt 通道，无法远程扫描' % topic)
+            print('[X] machines.%s 没有配 mqtt 通道，无法远程扫描' % topic)
             return 2
         print('══ 远端扫描 %s（%d 个掩码）══' % (topic, len(masks)))
         data = rpc_run(machine_cfg, remote_scan_code(masks))
@@ -423,7 +423,7 @@ def main():
         print('  扫描目录: %s' % ', '.join(data.get('roots') or []))
         hits = data.get('hits') or []
         for h in hits:
-            print('  ✅ %s ← %s（掩码 %s）' % (h.get('phone'), h.get('file'), h.get('mask')))
+            print('  [OK] %s ← %s（掩码 %s）' % (h.get('phone'), h.get('file'), h.get('mask')))
         if not hits:
             print('  (未找到) 远端日志里也只有掩码，没有匹配的全号')
         if online and not args.dry_run:

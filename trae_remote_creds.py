@@ -99,6 +99,10 @@ accessToken / refreshToken / 设备私钥，并合并写回同目录 !trae.json�
 """
 
 import argparse, base64, hashlib, json, os, platform, re, sys, time
+
+# 加密/签名与设备身份由公共模块提供，避免与签到/监控脚本各存一份
+from trae_crypto import dec_storage, enc_storage  # noqa: F401  (enc_storage 供切换脚本调用)
+from trae_accounts import machine_mid
 from datetime import datetime, timezone, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -227,205 +231,6 @@ def canon_host(v):
     if s == 'local' or s.startswith('mqtt:'):
         return s
     return 'mqtt:%s' % s
-
-
-# ══════════════════ storage.json 解密（纯标准库 AES-128-CBC） ══════════════════
-SALT_A = bytes([82, 9, 106, 213, 48, 54, 165, 56, 191, 64, 163, 158, 129, 243, 215, 251,
-                124, 227, 57, 130, 155, 47, 255, 135, 52, 142, 67, 68, 196, 222, 233, 203,
-                84, 123, 148, 50, 166, 194, 35, 61, 238, 76, 149, 11, 66, 250, 195, 78,
-                8, 46, 161, 102, 40, 217, 36, 178, 118, 91, 162, 73, 109, 139, 209, 37])
-SALT_B = bytes([31, 221, 168, 51, 136, 7, 199, 49, 177, 18, 16, 89, 39, 128, 236, 95,
-                96, 81, 127, 169, 25, 181, 74, 13, 45, 229, 122, 159, 147, 201, 156, 239,
-                160, 224, 59, 77, 174, 42, 245, 176, 200, 235, 187, 60, 131, 83, 153, 97,
-                23, 43, 4, 126, 186, 119, 214, 38, 225, 105, 20, 99, 85, 33, 12, 125])
-SALT_C = bytes([191, 192, 216, 250, 122, 246, 220, 97, 31, 254, 98, 27, 8, 72, 71, 176,
-                135, 99, 96, 18, 127, 101, 203, 104, 211, 102, 191, 125, 37, 72, 150, 156,
-                51, 229, 121, 35, 17, 153, 141, 177, 110, 131, 150, 128, 172, 255, 254, 6,
-                18, 140, 55, 62, 236, 249, 135, 64, 135, 12, 117, 4, 89, 149, 168, 209])
-SALT_D = bytes([246, 204, 26, 232, 232, 70, 129, 109, 223, 146, 169, 242, 23, 241, 105, 145,
-                50, 196, 165, 42, 254, 120, 3, 54, 244, 207, 209, 85, 53, 6, 138, 106,
-                175, 148, 31, 204, 186, 186, 165, 182, 87, 142, 49, 10, 39, 110, 26, 154,
-                86, 56, 173, 125, 18, 64, 198, 225, 99, 99, 83, 82, 191, 134, 76, 170])
-SALT_AES = bytes(a ^ b for a, b in zip(SALT_A, SALT_B))
-SALT_AES_PRIVATE = bytes(a ^ b for a, b in zip(SALT_C, SALT_D))
-ENC_AES = bytes([0x74, 0x63, 0x05, 0x10, 0x00, 0x00])
-ENC_AES_PRIVATE = bytes([18, 57, 32, 32, 2, 3])
-
-
-def _gmul(a, b):
-    p = 0
-    for _ in range(8):
-        if b & 1:
-            p ^= a
-        hi = a & 0x80
-        a = (a << 1) & 0xFF
-        if hi:
-            a ^= 0x1B
-        b >>= 1
-    return p
-
-
-def _build_sbox():
-    inv = [0] * 256
-    for i in range(1, 256):
-        for j in range(1, 256):
-            if _gmul(i, j) == 1:
-                inv[i] = j
-                break
-    sb = [0] * 256
-    for i in range(256):
-        x = inv[i] if i else 0
-        s = x
-        for _ in range(4):
-            x = ((x << 1) | (x >> 7)) & 0xFF
-            s ^= x
-        sb[i] = s ^ 0x63
-    return sb
-
-
-SBOX = _build_sbox()
-INV = [0] * 256
-for _i, _v in enumerate(SBOX):
-    INV[_v] = _i
-RC = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36]
-
-
-def _expand(key):
-    w = [list(key[i * 4:i * 4 + 4]) for i in range(4)]
-    for i in range(4, 44):
-        t = w[i - 1][:]
-        if i % 4 == 0:
-            t = t[1:] + t[:1]
-            t = [SBOX[b] for b in t]
-            t[0] ^= RC[i // 4 - 1]
-        w.append([w[i - 4][j] ^ t[j] for j in range(4)])
-    return w
-
-
-def _rk(w, r):
-    ws = w[r * 4:r * 4 + 4]
-    return [ws[c][k] for c in range(4) for k in range(4)]
-
-
-def _addrk(s, k):
-    return [s[i] ^ k[i] for i in range(16)]
-
-
-def _isub(s):
-    return [INV[b] for b in s]
-
-
-def _ishift(s):
-    return [s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11], s[8], s[5], s[2], s[15], s[12], s[9], s[6], s[3]]
-
-
-def _imix(s):
-    o = []
-    for c in range(4):
-        a = s[c * 4:c * 4 + 4]
-        o += [_gmul(a[0], 14) ^ _gmul(a[1], 11) ^ _gmul(a[2], 13) ^ _gmul(a[3], 9),
-              _gmul(a[0], 9) ^ _gmul(a[1], 14) ^ _gmul(a[2], 11) ^ _gmul(a[3], 13),
-              _gmul(a[0], 13) ^ _gmul(a[1], 9) ^ _gmul(a[2], 14) ^ _gmul(a[3], 11),
-              _gmul(a[0], 11) ^ _gmul(a[1], 13) ^ _gmul(a[2], 9) ^ _gmul(a[3], 14)]
-    return o
-
-
-def aes128_cbc_decrypt(key, iv, data):
-    w = _expand(key)
-    out = b''
-    prev = list(iv)
-    for off in range(0, len(data), 16):
-        blk = list(data[off:off + 16])
-        s = _addrk(blk, _rk(w, 10))
-        for r in range(9, 0, -1):
-            s = _ishift(s)
-            s = _isub(s)
-            s = _addrk(s, _rk(w, r))
-            s = _imix(s)
-        s = _ishift(s)
-        s = _isub(s)
-        s = _addrk(s, _rk(w, 0))
-        out += bytes(a ^ b for a, b in zip(s, prev))
-        prev = blk
-    return out
-
-
-def dec_type(header):
-    if header[0:6] == ENC_AES:
-        return 'AES'
-    if header[0:6] == ENC_AES_PRIVATE:
-        return 'AES_PRIVATE'
-    return 'UNKNOWN'
-
-
-def dec_storage(b64):
-    """解密 storage.json 里 iCubeAuthInfo://... 的 Base64 值，带 SHA-512 校验。"""
-    buf = base64.b64decode(b64)
-    if len(buf) < 38:
-        raise ValueError('密文长度不足')
-    et = dec_type(buf[0:6])
-    if et == 'UNKNOWN':
-        raise ValueError('未知加密头: %s' % buf[0:6].hex())
-    salt = SALT_AES_PRIVATE if et == 'AES_PRIVATE' else SALT_AES
-    fh = hashlib.sha512(hashlib.sha512(buf[6:38]).digest() + salt).digest()
-    pt = aes128_cbc_decrypt(fh[:16], fh[16:32], buf[38:])
-    stored_hash, plain = pt[:64], pt[64:]
-    pad = plain[-1] if plain else 0
-    plain = plain[:-pad] if 1 <= pad <= 16 else plain.rstrip(b'\x00').rstrip()
-    if stored_hash != hashlib.sha512(plain).digest():
-        raise ValueError('SHA-512 校验失败，解密密钥不对')
-    return plain.decode('utf-8'), et
-
-
-# ── 加密（dec_storage 的逆向，用于把账号写回远端 storage.json） ──
-def _sub_bytes(s):
-    return [SBOX[b] for b in s]
-
-
-def _shift_rows(s):
-    return [s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3],
-            s[8], s[13], s[2], s[7], s[12], s[1], s[6], s[11]]
-
-
-def _mix_columns(s):
-    out = []
-    for c in range(4):
-        a = s[c * 4:c * 4 + 4]
-        out += [_gmul(a[0], 2) ^ _gmul(a[1], 3) ^ a[2] ^ a[3],
-                a[0] ^ _gmul(a[1], 2) ^ _gmul(a[2], 3) ^ a[3],
-                a[0] ^ a[1] ^ _gmul(a[2], 2) ^ _gmul(a[3], 3),
-                _gmul(a[0], 3) ^ a[1] ^ a[2] ^ _gmul(a[3], 2)]
-    return out
-
-
-def aes128_cbc_encrypt(key, iv, data):
-    w = _expand(key)
-    out = b''
-    prev = list(iv)
-    for off in range(0, len(data), 16):
-        blk = [a ^ b for a, b in zip(data[off:off + 16], prev)]
-        s = _addrk(blk, _rk(w, 0))
-        for rnd in range(1, 10):
-            s = _mix_columns(_shift_rows(_sub_bytes(s)))
-            s = _addrk(s, _rk(w, rnd))
-        s = _addrk(_shift_rows(_sub_bytes(s)), _rk(w, 10))
-        out += bytes(s)
-        prev = s
-    return out
-
-
-def enc_storage(text):
-    """把明文加密成 storage.json 里 iCubeAuthInfo://... 的 Base64 值。
-
-    头部与盐和 dec_storage 完全对称：任意一台机器生成的密文，
-    复制到另一台机器后都能被同一个静态密钥解开。
-    """
-    plain = text.encode('utf-8')
-    pad = 16 - len(plain) % 16
-    body = hashlib.sha512(plain).digest() + plain + bytes([pad]) * pad
-    rnd = os.urandom(32)
-    fh = hashlib.sha512(hashlib.sha512(rnd).digest() + SALT_AES).digest()
-    return base64.b64encode(ENC_AES + rnd + aes128_cbc_encrypt(fh[:16], fh[16:32], body)).decode()
 
 
 # ══════════════════ 远端读取代码 ══════════════════
@@ -561,7 +366,7 @@ def rpc_call(machine_cfg, code):
             res = client_mqtt.rpc(code, **kw)
         except Exception as e:
             errors.append('#%d %s' % (idx, e))
-            log('  ✗ 通道 #%d 异常: %s' % (idx, e))
+            log('  [X] 通道 #%d 异常: %s' % (idx, e))
             continue
         cost = (time.time() - t0) * 1000
         log('  ← RPC #%d 返回: ok=%s latency_ms=%s wall_ms=%.0f broker=%s server_time=%s'
@@ -697,6 +502,9 @@ def _to_flat(a):
 def _to_v2(a):
     out = {'uid': str(a.get('uid') or '').strip(),
            'machine': str(a.get('machine') or '').strip()}
+    aliases = uid_aliases(a)
+    if aliases:
+        out['uidAlias'] = aliases
     cred = {k: a[k] for k in CRED_KEYS if a.get(k)}
     dev = {k: a[k] for k in DEV_KEYS if a.get(k)}
     if cred:
@@ -787,46 +595,44 @@ def mqtt_topics(machines):
             if isinstance(m, dict) and mqtt_channels(m)]
 
 
+def uid_aliases(a):
+    """账号的 uid 别名：服务端会把旧 uid 融合成新 uid（日志 old_uid → new_uid），
+    两个 uid 都应能定位到同一条账号，否则下次抓取会多出一条重复账号。"""
+    v = a.get('uidAlias')
+    if isinstance(v, str):
+        v = v.replace('，', ',').split(',')
+    return [str(x).strip() for x in (v or []) if str(x).strip()]
+
+
+def acct_uids(a):
+    return [u for u in ([str(a.get('uid') or '').strip()] + uid_aliases(a)) if u]
+
+
+def add_uid_alias(a, uid):
+    uid = str(uid or '').strip()
+    if not uid or uid == str(a.get('uid') or '').strip():
+        return False
+    al = uid_aliases(a)
+    if uid in al:
+        return False
+    al.append(uid)
+    a['uidAlias'] = al
+    return True
+
+
 def find_account(items, uid, machine=''):
-    """按 uid 精确匹配；只有该机器下的空 uid 占位账号才允许接管。
+    """按 uid 精确匹配（含融合后的 uidAlias）；只有该机器下的空 uid 占位账号才允许接管。
 
     同机器可以登录多个账号，按 machine 兜底会把别的账号覆盖掉，所以不再退化匹配。
     """
+    uid = str(uid or '').strip()
     for a in items:
-        if uid and str(a.get('uid') or '').strip() == uid:
+        if uid and uid in acct_uids(a):
             return a
     for a in items:
         if machine and str(a.get('machine') or '').strip() == machine and not str(a.get('uid') or '').strip():
             return a
     return None
-
-
-def normalize_mac(mac):
-    """把任意 hex 串规范成 6 字节 MAC（与 trae_sms_login.py 同一算法）。
-
-    只保留 hex 字符，不足 12 位末尾补 0，超长取前 12 位，输出小写冒号格式。
-    """
-    hexs = ''.join(c for c in str(mac or '').lower() if c in '0123456789abcdef')
-    if not hexs:
-        return ''
-    hexs = (hexs + '0' * 12)[:12]
-    return ':'.join(hexs[i:i + 2] for i in range(0, 12, 2))
-
-
-def machine_id_from_mac(mac):
-    """MachineID = sha256(小写冒号 MAC)，与 Trae 客户端算法一致。"""
-    m = normalize_mac(mac)
-    return hashlib.sha256(m.encode()).hexdigest() if m else ''
-
-
-def machine_mid(m):
-    """machines 条目的 MachineID：显式 MachineID 优先，否则由 mac 计算。"""
-    if not isinstance(m, dict):
-        return ''
-    mid = str(m.get('MachineID') or '').strip()
-    if not mid and m.get('mac'):
-        mid = machine_id_from_mac(m.get('mac'))
-    return mid
 
 
 def machine_of(identity, machines, fallback=''):
@@ -876,7 +682,14 @@ def merge_account(item, remote, account_json, device_json, machine_cfg, local=Fa
             rem[k] = v
             changes.append('remark.' + k)
 
-    put('uid', uid)
+    old_uid = str(item.get('uid') or '').strip()
+    if not old_uid:
+        put('uid', uid)
+    elif old_uid != uid:
+        # 服务端把旧 uid 融合成新 uid：保留原 uid 当主键，新 uid 记为别名，
+        # 既不影响依赖 uid 的签到/监控脚本，也不会让下次抓取多出一条账号。
+        if add_uid_alias(item, uid):
+            changes.append('uidAlias')
     put_rem('name', name)
     if not keep_local:
         put('accessToken', at)
@@ -968,12 +781,12 @@ def enrich_all(items, args):
         good, res = enrich_userinfo(a)
         if good:
             ok += 1
-            log('  ✅ %s uid=%s 手机掩码=%s 注册=%s'
+            log('  [OK] %s uid=%s 手机掩码=%s 注册=%s'
                 % (acct_name(a), a.get('uid') or '-',
                    res.get('phoneMasked') or '-', res.get('registerTime') or '-'))
         else:
             fail += 1
-            log('  ❌ %s uid=%s: %s' % (acct_name(a), a.get('uid') or '-', res))
+            log('  [X] %s uid=%s: %s' % (acct_name(a), a.get('uid') or '-', res))
     if not args.dry_run:
         save_items(args.config, items)
         log('已写回 %s' % args.config)
@@ -1054,24 +867,24 @@ def run_one(topic, machines, items, args):
         machine=machine_of(remote, machines, topic) or topic)
     log('⑥ 合并字段: %s' % (', '.join(changes) if changes else '无变化（已是最新）'))
     if note:
-        log('   ℹ️  %s' % note)
+        log('   [i]  %s' % note)
     if args.userinfo:
         good, res = enrich_userinfo(item)
         if good:
-            log('   📇 remark 已补全: 手机掩码=%s 注册=%s 最近登录=%s(%s)'
+            log('   [INFO] remark 已补全: 手机掩码=%s 注册=%s 最近登录=%s(%s)'
                 % (res.get('phoneMasked') or '-', res.get('registerTime') or '-',
                    res.get('lastLoginTime') or '-', res.get('lastLoginType') or '-'))
         else:
-            log('   ⚠️  remark 补全失败: %s' % res)
+            log('   [!]  remark 补全失败: %s' % res)
 
     if args.refresh:
         log('⑦ 用设备私钥强制续期（ExchangeToken + DeviceProof）…')
         got, msg = force_refresh(item)
         if got:
-            log('   ✅ 续期成功 accessToken=%s exp=%s(%s)'
+            log('   [OK] 续期成功 accessToken=%s exp=%s(%s)'
                 % (fp(item['accessToken']), jwt_exp(item['accessToken']), fmt_ts(jwt_exp(item['accessToken']))))
         else:
-            log('   ❌ 续期失败: %s' % msg)
+            log('   [X] 续期失败: %s' % msg)
             if '10101' in msg or '20403' in msg or '20405' in msg:
                 raise RuntimeError(msg)
 
@@ -1133,22 +946,22 @@ def run_local(items, machines, args):
         item, blob, account_json, device_json, None, local=True, machine=key)
     log('⑥ 合并字段: %s' % (', '.join(changes) if changes else '无变化（已是最新）'))
     if note:
-        log('   ℹ️  %s' % note)
+        log('   [i]  %s' % note)
     if args.userinfo:
         good, res = enrich_userinfo(item)
         if good:
-            log('   📇 remark 已补全: 手机掩码=%s 注册=%s 最近登录=%s(%s)'
+            log('   [INFO] remark 已补全: 手机掩码=%s 注册=%s 最近登录=%s(%s)'
                 % (res.get('phoneMasked') or '-', res.get('registerTime') or '-',
                    res.get('lastLoginTime') or '-', res.get('lastLoginType') or '-'))
         else:
-            log('   ⚠️  remark 补全失败: %s' % res)
+            log('   [!]  remark 补全失败: %s' % res)
     if args.refresh:
         log('⑦ 用本机设备私钥强制续期（ExchangeToken + DeviceProof）…')
         got, msg = force_refresh(item)
         if not got:
-            log('   ❌ 续期失败: %s' % msg)
+            log('   [X] 续期失败: %s' % msg)
             raise RuntimeError(msg)
-        log('   ✅ 续期成功 accessToken=%s exp=%s(%s)'
+        log('   [OK] 续期成功 accessToken=%s exp=%s(%s)'
             % (fp(item['accessToken']), jwt_exp(item['accessToken']), fmt_ts(jwt_exp(item['accessToken']))))
     if not args.dry_run:
         save_items(args.config, items)
@@ -1187,7 +1000,7 @@ def main():
     try:
         cfg = load_config(args.config)
     except Exception as e:
-        print('❌ 读取配置失败: %s' % e)
+        print('[X] 读取配置失败: %s' % e)
         return 2
     machines, items = cfg['machines'], cfg['accounts']
     topics = mqtt_topics(machines)
@@ -1240,7 +1053,7 @@ def main():
         try:
             run_local(items, machines, args)
         except Exception as e:
-            log('❌ 本机读取失败: %s' % e)
+            log('[X] 本机读取失败: %s' % e)
             return 1
         want = [x for x in want if x != 'local']
         if args.local or not want:
@@ -1249,7 +1062,7 @@ def main():
     if args.userinfo and not args.host:
         return enrich_all(items, args)
     if not topics:
-        print('❌ !trae.json 的 machines 里没有配 mqtt 通道的机器。')
+        print('[X] !trae.json 的 machines 里没有配 mqtt 通道的机器。')
         print('   请在 machines.<机器名>.mqtt 里写通道列表，例如：')
         print('   "mqtt": [{"request_topic": "<真实 topic>", "k": "<私钥>", "mb": 6, "timeout": 20}]')
         print('   键名用 client_mqtt 别名（request_topic / reply_topic / k / mb / timeout），')
@@ -1260,9 +1073,9 @@ def main():
         resolved = [find_machine(machines, w) for w in want]
         missing = [w for w, k in zip(want, resolved) if not k]
         if missing:
-            print('⚠️ 未匹配到: %s' % ','.join(missing))
+            print('[!] 未匹配到: %s' % ','.join(missing))
         if not any(resolved):
-            print('❌ 未匹配到机器: %s（可用: %s）' % (','.join(want), ','.join(topics)))
+            print('[X] 未匹配到机器: %s（可用: %s）' % (','.join(want), ','.join(topics)))
             return 2
         targets = [t for t in topics if t in resolved]
     else:
@@ -1277,7 +1090,7 @@ def main():
             ok += 1
         except Exception as e:
             fail += 1
-            log('❌ [%s] 抓取失败: %s' % (topic, e))
+            log('[X] [%s] 抓取失败: %s' % (topic, e))
     log('完成: 成功 %d，失败 %d' % (ok, fail))
     if not args.no_log:
         log('日志: %s' % LOG_FILE, quiet=True)

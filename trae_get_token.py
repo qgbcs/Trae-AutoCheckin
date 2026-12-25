@@ -6,13 +6,13 @@ Trae Token 提取器 · trae_get_token.py
 一键从 Trae 官方客户端本地数据里解出 refreshToken / accessToken，
 免抓包、免装依赖（纯 Python 标准库，自己实现 AES-128-CBC）。
 
-✨ 特性
+[*] 特性
   • 零依赖     纯标准库，无需 pip install
   • 免抓包     直接读客户端 storage.json 并自动解密
   • 一键输出   直接打印 refreshToken，复制进青龙环境变量即可
   • 自动找路径 自动探测 Trae CN / TRAE SOLO 等常见目录
 
-🚀 使用方法
+[GO] 使用方法
   1. 打开 Trae 客户端并登录一次（确保已产生凭据）
   2. 运行：python trae_get_token.py
   3. 复制输出的 TRAE_REFRESH_TOKEN 值，填入青龙面板环境变量
@@ -28,7 +28,7 @@ Trae Token 提取器 · trae_get_token.py
   四个值，填入青龙 / GitHub Actions 的环境变量或 Secrets 即可。
   原因：Trae 新版 ExchangeToken 要求带设备签名，缺了会报 20405 Device proof required。
 
-📌 说明
+[NOTE] 说明
   • 只读取本机自己的客户端凭据，不联网、不上传，安全无风险。
   • 多账号：在客户端依次登录每个账号，各跑一次 --accounts 就会累积到同一个数组里。
   • 账号目录可用 TRAE_ACCOUNT_DIR 指定，默认扫当前目录和脚本所在目录的 trae-*.json。

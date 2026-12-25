@@ -8,19 +8,19 @@ Trae 网页登录取凭据（OAuth 版） · trae_sms_login.py
   ② 在本机 127.0.0.1:17388 接住官网跳回来的回调（AuthCode）；
   ③ 用 AuthCode 调 ExchangeToken 换取新凭据并打印。
 
-✨ 为什么换成这条路（改造说明）
+[*] 为什么换成这条路（改造说明）
   • 登录 / 短信验证码 / 滑块全部发生在**官网页面**里，脚本不碰风控接口 ——
     机房 IP、代理 IP 不再是障碍（旧纯接口版会被 1105 滑块直接拦死）。
   • AuthCode 兑换**不需要设备私钥**，只要本机客户端设备身份里的公钥，链路更短。
   • 旧接口版（passport 发码 + mix_mode 混淆）已删除，本文件即换代后的实现。
 
-✨ 特性
+[*] 特性
   • 零依赖      纯标准库（手写 PKCE / 回调解析 / 本地回调服务器）
   • 免短信接口  不发码、不校验码，短信与滑块交给浏览器里的官网
   • 双产品线    默认 Trae(IDE) 线；--solo 切 SOLO 线
   • 强制续期项  AuthCode 兑换必须同时拿到 RefreshToken，缺了直接报错不落库
 
-🚀 使用方法
+[GO] 使用方法
   1. 有 Trae 客户端：登录过一次即可，脚本从 storage.json 取设备身份
      无 Trae 客户端：用 --mac 指定网卡 MAC，脚本按 Trae 算法生成设备身份
   2. 运行：python trae_sms_login.py
@@ -38,7 +38,7 @@ Trae 网页登录取凭据（OAuth 版） · trae_sms_login.py
   （默认当天日期，如 20261127）；设备私钥固定为 multi_mqtt.get_standard_pem_bytes(1)，
   DeviceID 由 MAC 确定性派生（同一 MAC 每次相同）。
 
-⚠️ 注意
+[!] 注意
   • 回调端口**固定 17388**：官网靠探测这个端口判断「客户端在线」，
     换端口或端口被占都会导致页面卡在「认证中」——被占时先退出 Trae 客户端。
   • 回调只绑 127.0.0.1，不对外网开放；结果按 uid 合并进同目录 !trae.json
@@ -61,6 +61,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+
+import trae_accounts
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -301,16 +303,15 @@ _BAD_MACS = {"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "ac:de:48:00:11:22"}
 
 
 def normalize_mac(mac):
-    """把任意 hex 串规范成 6 字节 MAC。
+    """把任意 hex 串规范成 6 字节 MAC（实现见 trae_accounts.normalize_mac）。
 
     只保留 hex 字符（忽略 : - 空格等分隔符），不足 12 位在末尾补 0，
     超长取前 12 位，最后输出 13:80:01:38:00:00 这种小写冒号格式。
     """
-    hexs = "".join(c for c in str(mac or "").lower() if c in "0123456789abcdef")
-    if not hexs:
+    m = trae_accounts.normalize_mac(mac)
+    if not m:
         raise ValueError("MAC 非法: %s" % mac)
-    hexs = (hexs + "0" * 12)[:12]
-    return ":".join(hexs[i:i + 2] for i in range(0, 12, 2))
+    return m
 
 
 def device_identity_from_mac(mac, machine_key=""):
@@ -337,7 +338,7 @@ def device_identity_from_mac(mac, machine_key=""):
     return {"DeviceID": DeviceID,
             "public_key": _STD_PUB_PEM.strip(),
             "private_key": private_key.strip(),
-            "MachineID": hashlib.sha256(mac.encode()).hexdigest(),
+            "MachineID": trae_accounts.machine_id_from_mac(mac),
             "DeviceName": mkey,
             "machine_key": mkey,
             "mac": mac,
@@ -657,7 +658,7 @@ def exchange_auth_code(line, host, auth_code, verifier, dev, sysf):
 # ══════════════════ 本地回调服务器（127.0.0.1:17388） ══════════════════
 def _html_page(ok, title, lines):
     color = "#12b76a" if ok else "#f04438"
-    icon = "✅" if ok else "❌"
+    icon = "[OK]" if ok else "[X]"
     body = "".join("<p>%s</p>" % _esc(x) for x in lines)
     return ("<!doctype html><html><head><meta charset=\"utf-8\"><title>%s</title>"
             "<style>body{margin:0;font-family:system-ui,'Microsoft YaHei',sans-serif;background:#0b1220;"
@@ -742,7 +743,7 @@ def serve_until_callback(port, timeout, process):
             shape = (self.command, self.path.split("?", 1)[0], tuple(sorted(params)))
             if shape not in seen or any(k in params for k in CRED_MARKERS):
                 seen.add(shape)
-                print("📥 收到请求: %s %s%s 参数=%s" %
+                print("[RECV] 收到请求: %s %s%s 参数=%s" %
                       (self.command, self.path.split("?", 1)[0],
                        (" body=%dB" % len(body)) if body else "",
                        list(params.keys()) or "（无，探测）"))
@@ -759,7 +760,7 @@ def serve_until_callback(port, timeout, process):
     except OSError as e:
         return "端口 %d 被占用（%s）。\n   多半是 Trae 客户端正在运行 —— 先退出客户端再试。" % (port, e)
     httpd.timeout = 1.0
-    print("👂 已监听 http://127.0.0.1:%d/authorize，官网的探测与回调都会打印在下面" % port)
+    print("[LISTEN] 已监听 http://127.0.0.1:%d/authorize，官网的探测与回调都会打印在下面" % port)
     deadline = time.monotonic() + timeout
     try:
         while not state["done"] and time.monotonic() < deadline:
@@ -786,10 +787,10 @@ def run_login(line, dev, sysf, args):
     url = build_authorize_url(line, dev, sysf, CALLBACK_PORT, trace_id, challenge)
 
     print("╔" + "═" * 58 + "╗")
-    print("║ 🤖 Trae 网页登录（OAuth） · %-30s║" % (cfg["label"],))
+    print("║ [BOT] Trae 网页登录（OAuth） · %-30s║" % (cfg["label"],))
     print("╚" + "═" * 58 + "╝")
-    print("📱 设备身份: %s（来源: %s）" % (dev["DeviceID"], str(dev.get("from"))[:52]))
-    print("🌐 授权 URL 已生成：")
+    print("[DEV] 设备身份: %s（来源: %s）" % (dev["DeviceID"], str(dev.get("from"))[:52]))
+    print("[WEB] 授权 URL 已生成：")
     print("   " + url)
     print()
 
@@ -813,12 +814,12 @@ def run_login(line, dev, sysf, args):
         if not cb["auth_code"] and not cb["refresh_token"]:
             outcome["error"] = "回调带凭据参数，但既无 AuthCode 也无 refreshToken"
             return ("result", False, "登录失败", ["登录信息不完整，请重新授权。"])
-        print("📨 收到回调：uid=%s name=%s host=%s" % (cb["uid"] or "-", cb["name"] or "-", cb["host"] or "-"))
+        print("[CALLBACK] 收到回调：uid=%s name=%s host=%s" % (cb["uid"] or "-", cb["name"] or "-", cb["host"] or "-"))
         if cb["auth_code"]:
-            print("🔐 AuthCode 已到手，正在兑换 Token …")
+            print("[AUTH] AuthCode 已到手，正在兑换 Token …")
             tokens, err = exchange_auth_code(line, cb["host"], cb["auth_code"], verifier, dev, sysf)
         else:
-            print("🔐 回调直接带回 refreshToken，跳过兑换")
+            print("[AUTH] 回调直接带回 refreshToken，跳过兑换")
             tokens, err = ({"accessToken": "", "refreshToken": cb["refresh_token"]}, None)
         if not tokens:
             outcome["error"] = err
@@ -830,22 +831,22 @@ def run_login(line, dev, sysf, args):
                 ["账号 %s 的凭据已获取，可以关闭本页（浏览器）。" % shown,
                  "回到终端查看 refreshToken / accessToken。"])
 
-    print("🕓 等待浏览器回调（最长 %d 秒）…" % args.timeout)
+    print("[TIME] 等待浏览器回调（最长 %d 秒）…" % args.timeout)
     if not args.no_open:
         try:
             webbrowser.open(url)
-            print("🚀 已尝试打开默认浏览器；没弹出就手动复制上面的 URL。")
+            print("[GO] 已尝试打开默认浏览器；没弹出就手动复制上面的 URL。")
         except Exception:
-            print("⚠️ 打不开浏览器，请手动复制上面的 URL。")
+            print("[!] 打不开浏览器，请手动复制上面的 URL。")
     err = serve_until_callback(CALLBACK_PORT, args.timeout, process)
     if err == "TIMEOUT":
         print("⏰ 等待超时（%d 秒）未收到回调。可加大 --timeout 或重试。" % args.timeout)
         return None
     if err:
-        print("❌ " + err)
+        print("[X] " + err)
         return None
     if outcome["error"]:
-        print("❌ 登录失败：" + outcome["error"])
+        print("[X] 登录失败：" + outcome["error"])
         return None
 
     tokens = outcome["tokens"]
@@ -860,7 +861,7 @@ def run_login(line, dev, sysf, args):
         remark["phoneMasked"] = mask
     print()
     print("─" * 60)
-    print("🎉 登录成功，凭证如下：")
+    print("[PASS] 登录成功，凭证如下：")
     print("   账号 UID : %s" % (uid or "-"))
     print("   昵称     : %s" % (name or "-"))
     if mask:
@@ -871,7 +872,7 @@ def run_login(line, dev, sysf, args):
     print("─" * 60)
     entry = {"accessToken": tokens["accessToken"], "refreshToken": tokens["refreshToken"],
              "uid": uid, "remark": remark}
-    print("📋 可直接放进 TRAE_ACCOUNTS 的条目（把长 token 原样保留）：")
+    print("[COPY] 可直接放进 TRAE_ACCOUNTS 的条目（把长 token 原样保留）：")
     print(json.dumps(entry, ensure_ascii=False, separators=(",", ":")))
     return {"uid": uid, "remark": remark, "accessToken": tokens["accessToken"],
             "refreshToken": tokens["refreshToken"]}
@@ -908,14 +909,14 @@ def merge_config(result, dev=None):
         with open(CONFIG_FILE, encoding="utf-8") as f:
             data = json.load(f)
     except Exception as e:
-        print("⚠️ 没读到 %s（%s），结果未落盘" % (CONFIG_FILE, e))
+        print("[!] 没读到 %s（%s），结果未落盘" % (CONFIG_FILE, e))
         return False
     if not (isinstance(data, dict) and isinstance(data.get("accounts"), list)):
-        print("⚠️ %s 不是 version/machines/accounts 结构，结果未落盘" % CONFIG_FILE)
+        print("[!] %s 不是 version/machines/accounts 结构，结果未落盘" % CONFIG_FILE)
         return False
     uid = str(result.get("uid") or "").strip()
     if not uid:
-        print("⚠️ 登录结果没有 uid，结果未落盘")
+        print("[!] 登录结果没有 uid，结果未落盘")
         return False
     acct = None
     for a in data["accounts"]:
@@ -1006,9 +1007,9 @@ def merge_config(result, dev=None):
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(tmp, CONFIG_FILE)
     except Exception as e:
-        print("⚠️ 写入 %s 失败：%s" % (CONFIG_FILE, e))
+        print("[!] 写入 %s 失败：%s" % (CONFIG_FILE, e))
         return False
-    print("💾 已%s到 %s（uid=%s）" % ("新增" if created else "合并", CONFIG_FILE, uid))
+    print("[SAVE] 已%s到 %s（uid=%s）" % ("新增" if created else "合并", CONFIG_FILE, uid))
     return True
 
 
@@ -1026,9 +1027,9 @@ def save(result, path=None, dev=None):
         data.append(result)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-        print("💾 已导出到 %s" % path)
+        print("[SAVE] 已导出到 %s" % path)
     except Exception as e:
-        print("⚠️ 保存失败：%s" % e)
+        print("[!] 保存失败：%s" % e)
 
 
 # ══════════════════ 入口 ══════════════════
@@ -1052,7 +1053,7 @@ def selftest():
         assert token in u1, "授权 URL 缺参数: %s" % token
     assert "hide_saas_login=true" in u2 and "auth_from=solo" in u2, "SOLO 参数不对"
     assert "hide_saas_login" not in u1, "TRAE 线不该有 hide_saas_login"
-    print("✅ 自检通过：PKCE / 回调解析 / 授权 URL（TRAE 22 参 + SOLO 23 参）全部正常")
+    print("[OK] 自检通过：PKCE / 回调解析 / 授权 URL（TRAE 22 参 + SOLO 23 参）全部正常")
 
 
 def main(argv=None):
@@ -1077,15 +1078,15 @@ def main(argv=None):
         try:
             dev = device_identity_from_mac(args.mac, args.machine_key)
         except ValueError as e:
-            print("❌ %s" % e)
+            print("[X] %s" % e)
             return 1
-        print("🧬 DeviceID=%s MachineID=%s DeviceName=%s machine=%s" %
+        print("[ID] DeviceID=%s MachineID=%s DeviceName=%s machine=%s" %
               (dev["DeviceID"], dev["MachineID"][:16] + "…",
                dev["DeviceName"], dev["machine_key"]))
     else:
         dev = load_device_identity(args.storage)
     if not dev:
-        print("❌ 没找到设备身份（客户端 storage.json，或未指定 --mac）。")
+        print("[X] 没找到设备身份（客户端 storage.json，或未指定 --mac）。")
         print("   → 请先安装并登录一次 Trae 客户端；")
         print("   → 或加 --mac 00:11:22:33:44:55 按网卡 MAC 生成设备身份；")
         print("   → 或手动指定：TRAE_DEVICE_ID=… TRAE_DEVICE_PUB_PEM=… TRAE_MACHINE_ID=… 再运行。")
@@ -1100,12 +1101,12 @@ def main(argv=None):
         if result:
             save(result, args.out, dev)
         try:
-            again = input("➡️  继续登录下一个账号？(y/N)：").strip().lower()
+            again = input("[NEXT]  继续登录下一个账号？(y/N)：").strip().lower()
         except EOFError:
             again = "n"
         if again != "y":
             break
-    print("🏁 结束")
+    print("[DONE] 结束")
     return 0
 
 
