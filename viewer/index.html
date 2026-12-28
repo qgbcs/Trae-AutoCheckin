@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trae 对话文本索引</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;background:#1e1f22;color:#d7d9dd;height:100vh;display:flex}
+main{flex:1;display:flex;min-height:0}
+#side{width:300px;border-right:1px solid #3a3d42;background:#232428;flex:0 0 300px;display:flex;flex-direction:column;min-height:0}
+#side .kw{padding:6px 8px;border-bottom:1px solid #2d2f34}
+#side .kw input{width:100%;padding:5px 8px;border-radius:5px;border:1px solid #4a4d53;background:#1b1c1f;color:#e6e8eb}
+#sideList{flex:1;overflow:auto}
+#sideList div.s{padding:6px 10px;border-bottom:1px solid #2d2f34;cursor:pointer;font-size:13px}
+#sideList div.s:hover{background:#2f3237}
+#sideList div.s.on{background:#33507a}
+#sideList .p{color:#8b8f96;font-size:11px}
+#pane{flex:1;display:flex;flex-direction:column;min-width:0}
+#bar{padding:8px 12px;background:#2b2d31;border-bottom:1px solid #3a3d42;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#q{flex:1;min-width:220px;padding:7px 10px;border-radius:6px;border:1px solid #4a4d53;background:#1b1c1f;color:#e6e8eb}
+#stat{color:#8b8f96;font-size:12px}
+#body{flex:1;overflow:auto;padding:10px 16px}
+.msg{border-bottom:1px solid #2d2f34;padding:8px 0}
+.r{font-size:11px;color:#8b8f96;margin-bottom:2px}
+.r.user{color:#7fc4ff}
+.r.assistant{color:#9be09b}
+.x{white-space:pre-wrap;word-break:break-word;font-family:Consolas,"Courier New",monospace;font-size:12.5px}
+#res .item{padding:6px 8px;border-bottom:1px solid #2d2f34;cursor:pointer}
+#res .item:hover{background:#2f3237}
+#res .who{color:#8b8f96;font-size:11px}
+.hint{color:#8b8f96;padding:10px 0}
+#who{color:#c9cdd3;font-size:12px;white-space:nowrap}
+#detailBtn{padding:4px 10px;border-radius:5px;border:1px solid #4a4d53;background:#1b1c1f;color:#c9cdd3;cursor:pointer;font-size:12px}
+#detail{padding:8px 12px;background:#202226;border-bottom:1px solid #3a3d42;font-size:12px}
+#detail table{border-collapse:collapse;width:100%}
+#detail td{padding:2px 8px;vertical-align:top;border-bottom:1px solid #2b2d31;word-break:break-all}
+#detail td.k{color:#8b8f96;white-space:nowrap;width:110px}
+#detail td.hex{font-family:Consolas,"Courier New",monospace;color:#e0b072}
+.im{max-width:100%;max-height:420px;display:block;margin:6px 0;border:1px solid #3a3d42;border-radius:4px;background:#111}
+#res .x img{max-height:120px}
+a.res{color:#7fc4ff;font-size:11px;margin-left:4px}
+</style>
+</head>
+<body>
+<main>
+  <div id="side">
+    <div class="kw"><input id="f" placeholder="筛选会话标题/项目"></div>
+    <div id="sideList"></div>
+  </div>
+  <div id="pane">
+    <div id="bar">
+      <input id="q" placeholder="搜索全部聊天记录，例如：MQTT RPC">
+      <span id="who"></span>
+      <button id="detailBtn">详情</button>
+      <span id="stat">加载中…</span>
+    </div>
+    <div id="detail" style="display:none"></div>
+    <div id="body">
+      <div id="res" style="display:none"></div>
+      <div id="chat"><div class="hint">左侧选会话，或上方输入关键词搜索全部记录（边加载边搜索，不卡界面）。</div></div>
+    </div>
+  </div>
+</main>
+<script>
+var MOD = __MOD__;
+var INFO = __INFO__;
+var STATE = __STATE__ || {};
+var META = {sessions: [], chunks: 0};
+var RECS = [], LOW = [], loaded = 0, indexed = 0, cur = -1, curRendered = 0;
+var FIRST = {}, pending = null, syncing = false;
+var searchToken = 0, sideKw = '', loadFailed = 0;
+
+function fmtBytes(n) {
+  if (!n) return '-';
+  var u = ['B', 'KB', 'MB', 'GB'], i = 0;
+  while (n >= 1024 && i < 3) { n /= 1024; i++ }
+  return n.toFixed(1) + ' ' + u[i];
+}
+function fmtTs(t) {
+  if (!t) return '-';
+  return new Date(t > 1e12 ? t : t * 1000).toLocaleString();
+}
+function renderInfo() {
+  var a = INFO.account || {}, db = INFO.db || {}, v = INFO.viewer || {};
+  var c = INFO.crypto || {}, f = INFO.files || {};
+  document.getElementById('who').textContent = [a.username || '(未知用户)',
+    a.phone ? ('手机 ' + a.phone) : '', INFO.machine || ''].filter(Boolean).join(' · ');
+  var rows = [
+    ['用户名', a.username], ['用户 ID', a.uid], ['手机号', a.phone],
+    ['账号存储', a.storage],
+    ['机器名', INFO.machine], ['系统', INFO.platform],
+    ['加密库', db.path], ['库大小', db.bytes ? fmtBytes(db.bytes) : ''],
+    ['页数', db.pages], ['坏页', db.bad_pages],
+    ['密钥原文', INFO.key_hex, 'hex'], ['key 掩码', INFO.key_masked],
+    ['key 来源 PID', INFO.key_pid],
+    ['加密算法', c.cipher], ['页大小 / 保留字节', [c.page_size, c.reserve].filter(function (n) { return n || n === 0 }).join(' / ')],
+    ['IV 位置', c.iv], ['HMAC', c.hmac], ['salt', c.salt], ['KDF', c.kdf],
+    ['WAL 文件', f.wal], ['WAL 帧 / 跳过', (INFO.wal_frames || 0) + ' / ' + (INFO.wal_skipped || 0)],
+    ['账号文件', f.storage], ['导出目录', f.dest], ['明文副本', f.plain],
+    ['索引目录', v.dir], ['索引 HTML', f.index_html],
+    ['会话数', v.sessions], ['跳过空会话', v.skipped_sessions],
+    ['记录条数', v.records], ['数据分片', v.chunks],
+    ['文本字符数', v.chars ? v.chars.toLocaleString() : ''],
+    ['单条上限', v.cap], ['截断条数', v.truncated], ['空文本条数', v.empty],
+    ['图片', (v.images || 0) + ' 张 / ' + fmtBytes(v.image_bytes)],
+    ['项目数', v.projects],
+    ['时间范围', (v.first_ts || v.last_ts) ? (fmtTs(v.first_ts) + ' ~ ' + fmtTs(v.last_ts)) : ''],
+    ['生成时间', v.generated_at || INFO.generated_at]
+  ];
+  var html = [];
+  for (var i = 0; i < rows.length; i++) {
+    var val = rows[i][1], cls = rows[i][2] === 'hex' ? ' class="hex"' : '';
+    html.push('<tr><td class="k">' + rows[i][0] + '</td><td' + cls + '>' +
+      esc(val === undefined || val === null || val === '' ? '-' : val) + '</td></tr>');
+  }
+  document.getElementById('detail').innerHTML = '<table>' + html.join('') + '</table>';
+}
+
+function api(expr) { return '/' + encodeURI(MOD + '.' + expr) }
+function loadScript(src, ok, bad) {
+  var s = document.createElement('script');
+  s.charset = 'utf-8';
+  s.src = src;
+  s.onload = ok;
+  s.onerror = bad;
+  document.head.appendChild(s);
+}
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>]/g, function (c) {
+    return {'&': '&amp;', '<': '&lt;', '>': '&gt;'}[c];
+  });
+}
+function stat(t) { document.getElementById('stat').textContent = t }
+var TOKEN_RE = new RegExp([
+  /\[\[(?:img|paste):[0-9A-Za-z._\-]{4,140}\.(?:png|jpg|jpeg|gif|webp)\]\]/.source,
+  /[A-Za-z]:[\\/]{1,2}[^"'<>\r\n]{0,400}?paste-files[\\/]{1,2}[0-9A-Za-z._\-]+\.(?:png|jpg|jpeg|gif|webp)/.source,
+  /trae-res:\/\/image\/[^\s"'<>]+/.source
+].join('|'), 'g');
+
+function imgTag(kind, name) {
+  return '<img class="im" loading="lazy" alt="' + esc(name) + '" src="' +
+    api(kind + "(p,'" + name + "')") + '">';
+}
+function tokenHtml(tok) {
+  if (tok.indexOf('[[') === 0) {                       // 导出时落的 [[img:..]] / [[paste:..]]
+    var body = tok.slice(2, -2), p = body.indexOf(':');
+    return imgTag(body.slice(0, p), body.slice(p + 1));
+  }
+  if (tok.indexOf('trae-res://') === 0) {              // Trae 远端资源，只能给链接
+    return esc(tok) + ' <a class="res" target="_blank" href="' + esc(tok) + '">[远端图片]</a>';
+  }
+  var name = tok.replace(/\\/g, '/').split('/').pop(); // 本地 paste-files 路径：保留原文 + 实时取图
+  return esc(tok) + imgTag('paste', name);
+}
+function renderText(t) {
+  /* 正文里的图片引用：本地粘贴图实时读盘、data:image 已落盘、trae-res 给链接 */
+  var s = String(t == null ? '' : t), out = '', last = 0, m;
+  TOKEN_RE.lastIndex = 0;
+  while ((m = TOKEN_RE.exec(s))) {
+    out += esc(s.slice(last, m.index)) + tokenHtml(m[0]);
+    last = m.index + m[0].length;
+  }
+  return out + esc(s.slice(last));
+}
+function dt(t, dateOnly) {
+  if (!t) return '';
+  var d = new Date(t > 1e12 ? t : t * 1000);
+  return dateOnly ? d.toLocaleDateString() : d.toLocaleString();
+}
+
+/* ---------- 分片：顺序后台加载，每片到达立刻可搜 ---------- */
+function addChunk(list) {
+  var start = RECS.length;
+  for (var i = 0; i < list.length; i++) {
+    if (FIRST[list[i].s] === undefined) FIRST[list[i].s] = start + i;
+    RECS.push(list[i]);
+  }
+  loaded++;
+  stat('已载入 ' + loaded + '/' + META.chunks + ' 片，共 ' + RECS.length + ' 条记录');
+  indexFrom(start);
+  if (cur >= 0) appendSession();       // 正在看会话：把新到的消息补进去
+  if (pending) resumePending();        // URL 指定的定位还没落地：每片到达再试
+  if (loaded >= META.chunks) stat('就绪：' + RECS.length + ' 条记录，可全文搜索');
+}
+function indexFrom(from) {
+  /* 小写副本按片增量建立，分段让出主线程，避免一次性 25M 字符卡住页面 */
+  var i = from;
+  (function work() {
+    var end = Math.min(RECS.length, i + 500);
+    for (; i < end; i++) LOW[i] = String(RECS[i].x || '').toLowerCase();
+    if (i < RECS.length) setTimeout(work, 0);
+  })();
+}
+var loading = false;
+function loadNext() {
+  if (loading) return;
+  if (loaded >= META.chunks) { stat('就绪：' + RECS.length + ' 条记录，可全文搜索'); return }
+  var idx = loaded;
+  loading = true;
+  loadScript(api('asset(p,' + idx + ')'), function () {
+    loading = false;
+    addChunk(window.TRAE_CHUNK[idx] || []);
+    setTimeout(loadNext, 0);
+  }, function () {
+    loading = false;
+    loadFailed++;
+    stat('分片 ' + idx + ' 载入失败，剩余 ' + (META.chunks - loaded) + ' 片未载入');
+    if (loadFailed >= 3) { stat('分片加载受阻，已停止'); return }
+    setTimeout(loadNext, 500);          // 失败也继续下一片，别让搜索永远等不到
+  });
+}
+
+/* ---------- 左栏会话 ---------- */
+function drawSide() {
+  var box = document.getElementById('sideList');
+  var out = [], n = 0;
+  for (var idx = 0; idx < META.sessions.length; idx++) {
+    var s = META.sessions[idx];
+    if (sideKw && ((s.title || '') + ' ' + (s.proj || '')).toLowerCase().indexOf(sideKw) < 0) continue;
+    out.push('<div class="s' + (idx === cur ? ' on' : '') + '" data-s="' + idx + '"><div>' +
+      esc(s.title || '(无标题)') + '</div><div class="p">' + esc(s.proj || '') + ' · ' +
+      s.n + ' 条 · ' + dt(s.ts, 1) + '</div></div>');
+    n++;
+  }
+  box.innerHTML = out.join('');
+  document.getElementById('f').value = sideKw;
+  stat('会话 ' + n + ' 个');
+}
+
+/* ---------- 会话正文：按已加载记录渲染，新分片到达后续写 ---------- */
+function appendSession() {
+  var s = META.sessions[cur] || {};
+  var box = document.getElementById('chat');
+  if (!box.querySelector('#msgs')) {
+    box.innerHTML = '<div style="color:#8b8f96;font-size:12px;margin-bottom:6px">' +
+      esc(s.proj || '') + ' / ' + esc(s.id) + '</div><div id="msgs"></div>';
+    curRendered = 0;
+  }
+  var msgs = box.querySelector('#msgs'), out = [], i = curRendered;
+  for (; i < RECS.length; i++) {
+    var r = RECS[i];
+    if (r.s !== cur) continue;
+    out.push('<div class="msg" id="m' + i + '"><div class="r ' + esc(r.r) + '">' + esc(r.r) +
+      ' · ' + dt(r.t) + '</div><div class="x">' + renderText(r.x) + '</div></div>');
+  }
+  curRendered = i;
+  if (out.length) msgs.insertAdjacentHTML('beforeend', out.join(''));
+}
+function openSession(idx, recI) {
+  cur = idx;
+  drawSide();
+  hideDetail();                        // 点别的条目：自动切到该条目并收起详情
+  document.getElementById('res').style.display = 'none';
+  var box = document.getElementById('chat');
+  box.style.display = '';
+  var body = document.getElementById('body');
+  box.innerHTML = '';
+  appendSession();
+  syncing = true;
+  if (typeof recI === 'number') {
+    var el = document.getElementById('m' + recI);
+    if (el) el.scrollIntoView({block: 'center'});
+  } else { body.scrollTop = 0 }
+  setTimeout(function () { syncing = false; syncUrl() }, 60);
+}
+
+/* ---------- URL 状态：会话/条目/关键词/滚动位置 写回地址栏 ---------- */
+function hideDetail() {
+  var d = document.getElementById('detail');
+  if (!d || d.style.display === 'none') return;
+  d.style.display = 'none';
+  document.getElementById('detailBtn').textContent = '详情';
+}
+function sessBase(idx) { return FIRST[idx] === undefined ? 0 : FIRST[idx] }
+function firstVisibleOrd() {
+  if (cur < 0) return 0;
+  var body = document.getElementById('body'), bb = body.getBoundingClientRect();
+  var nodes = body.querySelectorAll('.msg'), base = sessBase(cur), best = 0;
+  for (var i = 0; i < nodes.length; i++) {
+    if (nodes[i].getBoundingClientRect().top >= bb.top - 40) {
+      var gi = +nodes[i].id.slice(1);
+      best = gi - base;
+      break;
+    }
+    best = +nodes[i].id.slice(1) - base;
+  }
+  return Math.max(0, best);
+}
+function syncUrl() {
+  if (syncing) return;
+  var args = [];
+  if (cur >= 0) {
+    var s = META.sessions[cur] || {};
+    if (s.id) args.push('s=' + JSON.stringify(s.id));
+    args.push('r=' + firstVisibleOrd());
+  }
+  var q = document.getElementById('q').value.trim();
+  if (q) args.push('q=' + JSON.stringify(q));
+  args.push('y=' + Math.round(document.getElementById('body').scrollTop));
+  var code = MOD + '.html(p' + (args.length ? ',' + args.join(',') : '') + ')';
+  try { history.replaceState(null, '', '/' + encodeURI(code)) } catch (e) {}
+}
+function resumePending() {
+  /* URL 里给了会话/条目就定位过去；分片没到齐时按片重试 */
+  if (!pending) return;
+  var idx = pending.idx, ord = pending.ord || 0, wantY = pending.y || 0;
+  var k = -1, seen = 0;
+  for (var i = 0; i < RECS.length; i++) {
+    if (RECS[i].s !== idx) continue;
+    if (seen === ord) { k = i; break }
+    seen++;
+  }
+  if (k < 0 && loaded < META.chunks) return;      // 目标记录还在后面的分片里
+  pending = null;
+  openSession(idx);
+  if (wantY) {
+    document.getElementById('body').scrollTop = wantY;   // 有精确滚动位置就以它为准
+  } else if (k >= 0) {
+    var el = document.getElementById('m' + k);
+    if (el) el.scrollIntoView({block: 'center'});
+  }
+}
+
+/* ---------- 搜索：边扫边出结果，分片未到就等，可被新查询打断 ---------- */
+function startSearch(raw) {
+  var q = String(raw || '').trim().toLowerCase();
+  var token = ++searchToken;
+  var box = document.getElementById('res');
+  document.getElementById('chat').style.display = 'none';
+  box.style.display = '';
+  if (!q) { box.innerHTML = ''; return }
+  syncUrl();
+  var DOM_CAP = 2000, i = 0, found = 0, shown = 0, lastLen = 0, waited = 0;
+  box.innerHTML = '<div id="sum" style="color:#8b8f96;font-size:12px;margin-bottom:6px">搜索中…</div>' +
+    '<div id="hits"></div>';
+  var sum = document.getElementById('sum'), hits = document.getElementById('hits');
+  hits.onclick = function (e) {
+    var el = e.target.closest ? e.target.closest('.item') : null;
+    if (!el) return;
+    var k = +el.dataset.i;
+    openSession(RECS[k].s, k);
+  };
+  (function step() {
+    if (token !== searchToken) return;             // 已有新搜索，放弃本轮
+    var end = Math.min(RECS.length, i + 300), frag = [];
+    for (; i < end; i++) {
+      var low = LOW[i] !== undefined ? LOW[i] : String(RECS[i].x || '').toLowerCase();
+      var p = low.indexOf(q);
+      if (p < 0) continue;
+      found++;
+      if (shown >= DOM_CAP) continue;
+      var t = RECS[i].x, a = Math.max(0, p - 40), b = Math.min(t.length, p + q.length + 80);
+      var sess = META.sessions[RECS[i].s] || {};
+      frag.push('<div class="item" data-i="' + i + '"><div class="who">' + esc(sess.title || '(无标题)') +
+        ' · ' + dt(RECS[i].t, 1) + ' · ' + esc(RECS[i].r) + '</div><div class="x">' +
+        renderText((a > 0 ? '…' : '') + t.slice(a, b) + (b < t.length ? '…' : '')) + '</div></div>');
+      shown++;
+    }
+    if (frag.length) hits.insertAdjacentHTML('beforeend', frag.join(''));
+    sum.textContent = '命中 ' + found + (found > DOM_CAP ? '（仅显示前 ' + DOM_CAP + ' 条）' : '') +
+      (i < RECS.length || loaded < META.chunks ? '，搜索中…' : '');
+    if (i >= RECS.length && loaded < META.chunks) {
+      /* 等后面的分片：只看「记录数还在不在长」，长过就重新计时；停滞超 3 秒就自愈重试加载 */
+      if (RECS.length !== lastLen) { lastLen = RECS.length; waited = 0 }
+      else waited += 150;
+      if (waited > 3000) loadNext();
+      if (waited > 20000) { sum.textContent += '（分片加载停滞，已停止）'; return }
+      setTimeout(step, 150);
+      return;
+    }
+    if (i < RECS.length) { waited = 0; lastLen = RECS.length; setTimeout(step, 0); return }
+    sum.textContent = '命中 ' + found + (found > DOM_CAP ? '（仅显示前 ' + DOM_CAP + ' 条）' : '');
+  })();
+}
+
+document.getElementById('q').oninput = function () {
+  var v = this.value;
+  if (v.trim().length >= 2) startSearch(v);
+  else if (!v.trim()) {
+    searchToken++;
+    document.getElementById('res').style.display = 'none';
+    document.getElementById('chat').style.display = '';
+    syncUrl();
+  }
+};
+document.getElementById('q').onkeydown = function (e) {
+  if (e.key === 'Enter') startSearch(this.value);
+};
+document.getElementById('f').oninput = function () {
+  sideKw = this.value.trim().toLowerCase();
+  drawSide();
+};
+document.getElementById('sideList').onclick = function (e) {
+  var el = e.target.closest ? e.target.closest('.s') : null;
+  if (el) openSession(+el.dataset.s);
+};
+document.getElementById('detailBtn').onclick = function () {
+  var d = document.getElementById('detail');
+  var hide = d.style.display !== 'none';
+  d.style.display = hide ? 'none' : '';
+  this.textContent = hide ? '详情' : '隐藏';
+};
+var scrollTimer = 0;
+document.getElementById('body').onscroll = function () {
+  if (syncing) return;
+  clearTimeout(scrollTimer);
+  scrollTimer = setTimeout(syncUrl, 250);       // 滚动位置也进 URL（防抖）
+};
+renderInfo();
+
+function handleState() {
+  /* 打开时按 URL 参数还原：优先搜索词，其次会话+条目+滚动位置 */
+  var qIn = document.getElementById('q');
+  if (STATE.q) {
+    qIn.value = STATE.q;
+    startSearch(STATE.q);
+    return;
+  }
+  for (var i = 0; i < META.sessions.length; i++) {
+    if (META.sessions[i].id !== STATE.s) continue;
+    pending = {idx: i, ord: STATE.r || 0, y: STATE.y || 0};
+    resumePending();
+    return;
+  }
+  if (STATE.y) document.getElementById('body').scrollTop = STATE.y;
+  syncUrl();
+}
+
+loadScript(api('asset(p)'), function () {
+  META = window.TRAE_META || {sessions: [], chunks: 0};
+  drawSide();
+  handleState();
+  loadNext();
+}, function () {
+  stat('manifest 载入失败：先运行 trae_chat_db_export.py --text');
+});
+</script>
+</body>
+</html>

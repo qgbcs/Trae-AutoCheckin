@@ -34,6 +34,7 @@ ai-agent 的历史记录不在 memory/hub 里，而在 SQLCipher 加密的
 
 用法:
   python trae_chat_db_export.py                        # 本机：取 key→解密→导出→清理
+  python trae_chat_db_export.py --text                 # 只导出文本索引 + 离线 HTML 查看器
   python trae_chat_db_export.py --dry-run              # 只探测进程/key/库大小/磁盘
   python trae_chat_db_export.py --dest D:\\bak\\trae    # 换存储根目录
   python trae_chat_db_export.py --plain-dir D:\\tmp     # 明文副本放别的盘（C 盘紧张时）
@@ -657,9 +658,370 @@ def export_tables(plain_path, dest):
             'files': files, 'bytes': bytes_}
 
 
+# ══════════════════ 纯文本索引 + HTML 查看器 ══════════════════
+TEXT_CAP = 12000          # 单条消息文本上限（工具返回全文往往几十万字符）
+CHUNK_CHARS = 4 * 1024 * 1024   # 每个数据分片约 4M 字符
+DEBUG_TEXT = False        # 调试：打印 content JSON 结构骨架
+
+# 人可读文本字段（用户消息 text_content；assistant 任务消息在 plan_item 里）
+TEXT_KEYS = ('text_content', 'text', 'thought', 'reasoning_content', 'reasoning',
+             'content', 'output', 'result', 'summary', 'messages', 'parts',
+             'plan_item', 'tool_call_info')
+
+
+def _collect_text(obj, out, depth=0):
+    """从 content/task 的 JSON 里抽人可读文本：文本块、工具名+参数、工具输出。"""
+    if depth > 8:
+        return
+    if isinstance(obj, str):
+        if obj.strip():
+            out.append(obj)
+        return
+    if isinstance(obj, (int, float, bool)) or obj is None:
+        return
+    if isinstance(obj, list):
+        for v in obj:
+            _collect_text(v, out, depth + 1)
+        return
+    if not isinstance(obj, dict):
+        return
+    t = str(obj.get('type') or '').lower()
+    name = obj.get('name') or obj.get('tool_name') or obj.get('tool')
+    params = obj.get('params') or obj.get('arguments') or obj.get('input') or obj.get('tool_params')
+    # 工具调用块：带上工具名与参数，result 交给下面的 TEXT_KEYS 收集
+    if isinstance(name, str) and name and (params is not None or obj.get('result') is not None):
+        try:
+            arg_s = json.dumps(params, ensure_ascii=False) if params is not None else ''
+        except Exception:
+            arg_s = str(params)
+        out.append('[工具: %s] %s' % (name, arg_s[:2000]))
+    hit = False
+    for key in TEXT_KEYS:
+        if key in obj:
+            hit = True
+            _collect_text(obj[key], out, depth + 1)
+    if not hit and not t:
+        for key, val in obj.items():
+            if key in ('id', 'type', 'status', 'created_at', 'updated_at',
+                       'message_id', 'task_id', 'session_id', 'agent_run_id'):
+                continue
+            _collect_text(val, out, depth + 1)
+
+
+def message_text(row, cap=TEXT_CAP):
+    """把一条消息的 content JSON 转成纯文本；返回 (文本, 是否截断)。"""
+    parts = []
+    for raw in (row.get('general_content'), row.get('task_content')):
+        if not raw:
+            continue
+        try:
+            _collect_text(json.loads(raw), parts)
+        except Exception:
+            parts.append(str(raw))
+    text = '\n'.join(p for p in parts if p.strip())
+    cut = False
+    if len(text) > cap:
+        text = text[:cap] + '\n…[已截断 %d 字符]' % (len(text) - cap)
+        cut = True
+    return text, cut
+
+
+VIEWER_HTML = """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>Trae 对话文本索引</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;
+background:#1e1f22;color:#d7d9dd;height:100vh;display:flex}
+main{flex:1;display:flex;min-height:0}
+#bar{padding:8px 12px;background:#2b2d31;border-bottom:1px solid #3a3d42;display:flex;gap:10px;
+align-items:center;flex-wrap:wrap}
+#q{flex:1;min-width:220px;padding:7px 10px;border-radius:6px;border:1px solid #4a4d53;background:#1b1c1f;color:#e6e8eb}
+#stat{color:#8b8f96;font-size:12px}
+#side{width:300px;border-right:1px solid #3a3d42;overflow:auto;background:#232428}
+#side div.s{padding:6px 10px;border-bottom:1px solid #2d2f34;cursor:pointer;font-size:13px}
+#side div.s:hover{background:#2f3237}#side div.s.on{background:#33507a}
+#side .p{color:#8b8f96;font-size:11px}
+#pane{flex:1;display:flex;flex-direction:column;min-width:0}
+#body{flex:1;overflow:auto;padding:10px 16px}
+.msg{border-bottom:1px solid #2d2f34;padding:8px 0}
+.r{font-size:11px;color:#8b8f96;margin-bottom:2px}
+.r.user{color:#7fc4ff}.r.assistant{color:#9be09b}
+.x{white-space:pre-wrap;word-break:break-word;font-family:Consolas,"Courier New",monospace;font-size:12.5px}
+.hit{background:#6b5b00;color:#fff}
+#res .item{padding:6px 8px;border-bottom:1px solid #2d2f34;cursor:pointer}
+#res .item:hover{background:#2f3237}#res .who{color:#8b8f96;font-size:11px}
+.hint{color:#8b8f96;padding:10px 0}
+</style></head><body>
+<main><div id="side"></div>
+<div id="pane">
+<div id="bar">
+<input id="q" placeholder="搜索全部聊天记录，例如：MQTT RPC">
+<span id="stat">加载中…</span></div>
+<div id="body">
+<div id="res" style="display:none"></div><div id="chat"><div class="hint">
+左侧选会话，或上方输入关键词搜索全部记录（加载完分片后可用）。</div></div>
+</div></div></main>
+<script src="manifest.js" charset="utf-8"></script>
+<script>
+var META=window.TRAE_META||{sessions:[],chunks:0},RECS=[],LOW=[],loaded=0,cur=-1;
+function esc(s){return s.replace(/[&<>]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;'}[c]})}
+function stat(t){document.getElementById('stat').textContent=t}
+function addChunk(list){for(var i=0;i<list.length;i++){RECS.push(list[i]);LOW.push((list[i].x||'').toLowerCase())}
+ loaded++;stat('已载入 '+loaded+'/'+META.chunks+' 片，共 '+RECS.length+' 条记录');}
+function loadNext(){
+ if(loaded>=META.chunks){stat('就绪：'+RECS.length+' 条记录，可搜索');return}
+ var idx=loaded,s=document.createElement('script');s.charset='utf-8';
+ s.src='chunk_'+String(idx).padStart(3,'0')+'.js';
+ s.onload=function(){addChunk(window.TRAE_CHUNK[idx]||[]);setTimeout(loadNext,0)};
+ s.onerror=function(){stat('分片 '+idx+' 载入失败')};
+ document.head.appendChild(s);}
+function sessions(){return META.sessions}
+function dt(t,dateOnly){if(!t)return '';var ms=t>1e12?t:t*1000;var d=new Date(ms);
+ return dateOnly?d.toLocaleDateString():d.toLocaleString()}
+function drawSide(kw){
+ var box=document.getElementById('side');box.innerHTML='';var n=0;
+ sessions().forEach(function(s,idx){
+  if(kw&&((s.title||'')+' '+(s.proj||'')).toLowerCase().indexOf(kw)<0)return;
+  var d=document.createElement('div');d.className='s'+(idx===cur?' on':'');
+  d.innerHTML='<div>'+(esc(s.title||'(无标题)'))+'</div><div class="p">'+esc(s.proj||'')+
+   ' · '+s.n+' 条 · '+dt(s.ts,1)+'</div>';
+  d.onclick=function(){openSession(idx)};box.appendChild(d);n++;});
+ stat('会话 '+n+' 个');
+}
+function openSession(idx,recI){
+ cur=idx;drawSide('');
+ document.getElementById('res').style.display='none';
+ var s=sessions()[idx],box=document.getElementById('chat');box.style.display='';
+ var out=['<div style="color:#8b8f96;font-size:12px;margin-bottom:6px">'+esc(s.proj||'')+' / '+
+  esc(s.id)+'</div>'];
+ RECS.forEach(function(r,j){if(r.s!==idx)return;
+  out.push('<div class="msg" id="m'+j+'"><div class="r '+r.r+'">'+esc(r.r)+' · '+dt(r.t)+
+   '</div><div class="x">'+esc(r.x)+'</div></div>');});
+ box.innerHTML=out.join('');
+ if(typeof recI==='number'){var el=document.getElementById('m'+recI);
+  if(el)el.scrollIntoView({block:'center'})}else{box.scrollTop=0}}
+function doSearch(q){
+ q=(q||'').trim().toLowerCase();var box=document.getElementById('res');
+ document.getElementById('chat').style.display='none';box.style.display='';
+ if(!q){box.innerHTML='';return}
+ var out=[],cap=300;
+ for(var i=0;i<RECS.length&&out.length<cap;i++){
+  var p=LOW[i].indexOf(q);if(p<0)continue;
+  var s=sessions()[RECS[i].s]||{},t=RECS[i].x;
+  var a=Math.max(0,p-40),b=Math.min(t.length,p+q.length+80);
+  out.push({i:i,txt:(a>0?'…':'')+t.slice(a,b)+(b<t.length?'…':''),
+   who:(s.title||'')+' · '+dt(RECS[i].t,1)});}
+ var h=['<div style="color:#8b8f96;font-size:12px;margin-bottom:6px">命中 '+out.length+
+  (out.length>=cap?'+（仅显示前 '+cap+' 条）':'')+'</div>'];
+ out.forEach(function(o){h.push('<div class="item" data-i="'+o.i+'"><div class="who">'+
+  esc(o.who)+'</div><div class="x">'+esc(o.txt)+'</div></div>')});
+ box.innerHTML=h.join('');
+ Array.prototype.forEach.call(box.querySelectorAll('.item'),function(el){
+  el.onclick=function(){openSession(RECS[+el.dataset.i].s,+el.dataset.i)}});}
+document.getElementById('q').oninput=function(){var v=this.value.trim();
+ if(v.length>=2){doSearch(v)}else if(!v){document.getElementById('res').style.display='none';
+  document.getElementById('chat').style.display=''}};
+document.getElementById('q').onkeydown=function(e){if(e.key==='Enter')doSearch(this.value)};
+drawSide('');loadNext();
+</script></body></html>
+"""
+
+
+def _skel(o, d=0):
+    """把 JSON 结构压成一行骨架，用于排错。"""
+    if d > 4:
+        return '…'
+    if isinstance(o, dict):
+        return '{' + ', '.join('%s:%s' % (k, _skel(v, d + 1))
+                               for k, v in list(o.items())[:14]) + '}'
+    if isinstance(o, list):
+        return '[' + ', '.join(_skel(v, d + 1) for v in o[:3]) + ']'
+    return repr(o)[:70]
+
+
+def _probe_rows(rows):
+    for r in rows[:4]:
+        log('  [PROBE] role=%s type=%s' % (r.get('message_role'), r.get('message_type')))
+        for col in ('general_content', 'task_content'):
+            raw = r.get(col) or ''
+            if not raw:
+                log('    %s: <empty>' % col)
+                continue
+            try:
+                log('    %s(%d): %s' % (col, len(raw), _skel(json.loads(raw))))
+            except Exception as exc:
+                log('    %s(%d): 解析失败 %s %r' % (col, len(raw), exc, raw[:100]))
+
+
+IMG_DATA_RE = re.compile(r'data:image/(png|jpeg|jpg|gif|webp);base64,([A-Za-z0-9+/=]{200,})')
+IMG_MAX_BYTES = 8 * 1024 * 1024
+
+
+def extract_images(text, img_dir):
+    """把正文里的 data:image base64 落成 img/ 下的独立文件，正文只留 [[img:名字]]。
+
+    图片属于附加信息：单张坏掉/过大只跳过它本身，绝不影响文本索引。
+    """
+    if 'data:image' not in text:
+        return text, 0, 0
+    count = byte_sum = 0
+
+    def repl(match):
+        nonlocal count, byte_sum
+        ext = 'jpg' if match.group(1) == 'jpeg' else match.group(1)
+        try:
+            raw = base64.b64decode(match.group(2))
+        except Exception:
+            return match.group(0)
+        if not raw or len(raw) > IMG_MAX_BYTES:
+            return match.group(0)
+        name = hashlib.sha1(raw).hexdigest()[:20] + '.' + ext
+        path = os.path.join(img_dir, name)
+        if not os.path.isfile(path):
+            try:
+                with open(path, 'wb') as fh:
+                    fh.write(raw)
+            except OSError:
+                return match.group(0)
+            count += 1
+            byte_sum += len(raw)
+        return '[[img:%s]]' % name
+
+    return IMG_DATA_RE.sub(repl, text), count, byte_sum
+
+
+def build_text_index(plain_path, dest, cap=TEXT_CAP, summary=None):
+    """只导出「人可读文本」索引 + 一个离线 HTML 查看器（无服务端、可直接双击打开）。"""
+    con = sqlite3.connect('file:%s?mode=ro&immutable=1' % plain_path.replace('\\', '/'),
+                          uri=True)
+    con.row_factory = sqlite3.Row
+    cur = con.cursor()
+    projects = {r['project_id']: dict(r) for r in cur.execute('select * from project')}
+    sessions = [dict(r) for r in
+                cur.execute('select * from chat_session order by created_at desc')]
+
+    view = os.path.join(dest, 'viewer')
+    img_dir = os.path.join(view, 'img')
+    os.makedirs(img_dir, exist_ok=True)
+    meta_sessions, records = [], []
+    chars_all = chars_kept = truncated = skipped = empty = images = img_bytes = 0
+    probed = False
+    t0 = time.time()
+    for s in sessions:
+        rows = [dict(r) for r in cur.execute(MSG_SQL, (s['session_id'],))]
+        if not rows:
+            skipped += 1
+            continue
+        if DEBUG_TEXT and not probed and len(rows) > 3:
+            probed = True
+            _probe_rows(rows)
+        if not meta_sessions:
+            log('  时间样例: session=%r message=%r (类型 %s/%s)'
+                % (s.get('created_at'), rows[0].get('created_at'),
+                   type(s.get('created_at')).__name__, type(rows[0].get('created_at')).__name__))
+        proj = projects.get(s.get('project_id') or '', {})
+        idx = len(meta_sessions)
+        meta_sessions.append({
+            'id': s['session_id'],
+            'title': s.get('session_title') or '',
+            'proj': proj.get('name') or os.path.basename(
+                (proj.get('absolute_path') or '').rstrip('\\')) or '',
+            'path': proj.get('absolute_path') or '',
+            'ts': s.get('created_at') or 0,
+            'n': len(rows),
+        })
+        for r in rows:
+            text, cut = message_text(r, cap)
+            text, n_img, n_bytes = extract_images(text, img_dir)
+            images += n_img
+            img_bytes += n_bytes
+            chars_all += len(text)
+            chars_kept += len(text)
+            truncated += 1 if cut else 0
+            if not text.strip():
+                empty += 1
+                continue
+            records.append({'s': idx, 't': r.get('created_at') or 0,
+                            'r': r.get('message_role') or '', 'x': text})
+    con.close()
+
+    # 按字符量切分片，避免单个 js 过大导致浏览器卡死
+    chunks, buf, size = [], [], 0
+    for rec in records:
+        buf.append(rec)
+        size += len(rec['x'])
+        if size >= CHUNK_CHARS:
+            chunks.append(buf)
+            buf, size = [], 0
+    if buf:
+        chunks.append(buf)
+    for i, part in enumerate(chunks):
+        with open(os.path.join(view, 'chunk_%03d.js' % i), 'w', encoding='utf-8') as fh:
+            fh.write('window.TRAE_CHUNK=(window.TRAE_CHUNK||[]);'
+                     'window.TRAE_CHUNK[%d]=%s;\n'
+                     % (i, json.dumps(part, ensure_ascii=False, separators=(',', ':'))))
+    manifest = {'generated_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+                'sessions': meta_sessions, 'chunks': len(chunks),
+                'records': len(records), 'chars': chars_kept,
+                'truncated': truncated, 'cap': cap}
+    with open(os.path.join(view, 'manifest.js'), 'w', encoding='utf-8') as fh:
+        fh.write('window.TRAE_META=%s;\n'
+                 % json.dumps(manifest, ensure_ascii=False, separators=(',', ':')))
+    stamps = [s['ts'] for s in meta_sessions if s.get('ts')]
+    info = {
+        'generated_at': manifest['generated_at'],
+        'machine': (summary or {}).get('machine'),
+        'platform': (summary or {}).get('platform'),
+        'account': (summary or {}).get('account') or {},
+        'db': {'path': (summary or {}).get('db'),
+               'bytes': (summary or {}).get('db_bytes'),
+               'pages': (summary or {}).get('pages'),
+               'bad_pages': (summary or {}).get('bad_pages')},
+        'key_pid': (summary or {}).get('key_pid'),
+        'key_masked': (summary or {}).get('key_masked'),
+        'key_hex': (summary or {}).get('key_hex'),
+        'crypto': {'cipher': 'AES-256-CBC (SQLCipher 4)',
+                   'page_size': PAGE_SIZE, 'reserve': RESERVE,
+                   'iv': '页尾 %d..%d（16 字节）' % (IV_OFF, IV_OFF + 16),
+                   'hmac': '页尾 %d..%d（SHA512，64 字节）' % (IV_OFF + 16, PAGE_SIZE),
+                   'salt': '第 1 页前 16 字节', 'kdf': 'raw 32 字节（进程内存直取，无 PBKDF2）'},
+        'files': {'db': (summary or {}).get('db'),
+                  'wal': ((summary or {}).get('db') or '') + '-wal',
+                  'storage': ((summary or {}).get('account') or {}).get('storage'),
+                  'dest': (summary or {}).get('dest'),
+                  'plain': '(解密完成即删)',
+                  'index': view, 'index_html': os.path.join(view, 'index.html')},
+        'wal_frames': (summary or {}).get('wal_frames'),
+        'wal_skipped': (summary or {}).get('wal_skipped'),
+        'viewer': {'dir': view, 'sessions': len(meta_sessions),
+                   'skipped_sessions': skipped, 'records': len(records),
+                   'chunks': len(chunks), 'chars': chars_kept, 'cap': cap,
+                   'truncated': truncated, 'empty': empty,
+                   'images': images, 'image_bytes': img_bytes,
+                   'projects': len({s['proj'] for s in meta_sessions if s.get('proj')}),
+                   'first_ts': min(stamps) if stamps else 0,
+                   'last_ts': max(stamps) if stamps else 0},
+    }
+    with open(os.path.join(view, 'meta.json'), 'w', encoding='utf-8') as fh:
+        json.dump(info, fh, ensure_ascii=False, indent=1)
+    with open(os.path.join(view, 'index.html'), 'w', encoding='utf-8') as fh:
+        fh.write(VIEWER_HTML)
+    total = sum(os.path.getsize(os.path.join(view, f)) for f in os.listdir(view))
+    log('  文本索引：%d 会话（跳过无消息 %d）、%d 条记录、%d 分片、%.1f MB、%.0fs'
+        % (len(meta_sessions), skipped, len(records), len(chunks), total / 1048576.0,
+           time.time() - t0))
+    log('  空文本消息 %d 条，截断 %d 条（单条上限 %d 字符）' % (empty, truncated, cap))
+    if images:
+        log('  图片 %d 张（%.1f MB）已落盘到 %s' % (images, img_bytes / 1048576.0, img_dir))
+    return {'viewer_sessions': len(meta_sessions), 'viewer_records': len(records),
+            'viewer_chunks': len(chunks), 'viewer_bytes': total,
+            'viewer_truncated': truncated, 'viewer_images': images,
+            'viewer_image_bytes': img_bytes}
+
+
 # ══════════════════ 主流程 ══════════════════
 def run_export(dest_root=DEFAULT_DEST, name=None, appdata=None, db_path=None,
-               plain_dir='', keep_plain=False, dry_run=False):
+               plain_dir='', keep_plain=False, dry_run=False, text_only=False):
     """取 key → 解密 → 导出，全部在本机完成；返回摘要 dict（远端模式也跑它）。"""
     stamp = time.strftime('%Y-%m-%d %H:%M:%S')
     acc = current_account(appdata)
@@ -691,6 +1053,7 @@ def run_export(dest_root=DEFAULT_DEST, name=None, appdata=None, db_path=None,
         return summary
     log('[KEY] PID %s 命中 raw key: %s…（%d 字节）' % (pid, key.hex()[:8], len(key)))
     summary['key_masked'] = key.hex()[:8] + '…'
+    summary['key_hex'] = key.hex()
     if dry_run:
         log('[DRY] 只探测，不解密')
         return summary
@@ -704,7 +1067,8 @@ def run_export(dest_root=DEFAULT_DEST, name=None, appdata=None, db_path=None,
 
     plain_root = plain_dir or tempfile.gettempdir()
     plain = os.path.join(plain_root, 'trae_db_plain.db')
-    need = os.path.getsize(db) + 256 * 1048576
+    headroom = 64 * 1048576 if text_only else 256 * 1048576
+    need = os.path.getsize(db) + headroom
     free = shutil.disk_usage(plain_root).free
     log('[DISK] %s 剩余 %.2f GB，需要 %.2f GB'
         % (plain_root, free / 1073741824.0, need / 1073741824.0))
@@ -718,10 +1082,17 @@ def run_export(dest_root=DEFAULT_DEST, name=None, appdata=None, db_path=None,
     summary.update({'pages': pages, 'bad_pages': bad,
                     'wal_frames': frames, 'wal_skipped': skipped})
     try:
-        stats = export_tables(plain, dest)
-        summary.update(stats)
-        log('[OK] 导出完成: %s（%d 会话，%d 文件，%.1f MB）'
-            % (dest, stats['sessions'], stats['files'], stats['bytes'] / 1048576.0))
+        if text_only:
+            stats = build_text_index(plain, dest, summary=summary)
+            summary.update(stats)
+            log('[OK] 文本索引完成: %s（%d 会话，%d 条记录，%.1f MB）'
+                % (os.path.join(dest, 'viewer'), stats['viewer_sessions'],
+                   stats['viewer_records'], stats['viewer_bytes'] / 1048576.0))
+        else:
+            stats = export_tables(plain, dest)
+            summary.update(stats)
+            log('[OK] 导出完成: %s（%d 会话，%d 文件，%.1f MB）'
+                % (dest, stats['sessions'], stats['files'], stats['bytes'] / 1048576.0))
     finally:
         if keep_plain:
             log('[KEEP] 明文副本保留: %s' % plain)
@@ -756,7 +1127,7 @@ def _eval_rpc_key(expr):
 
 
 def run_remote(host, key='', timeout=600.0, mb=6, client_dir='', dest=DEFAULT_DEST,
-               name=None, plain_dir='', keep_plain=False, dry_run=False):
+               name=None, plain_dir='', keep_plain=False, dry_run=False, text_only=False):
     """远端取 key、远端解密、远端导出；只把源码发过去、摘要传回来。"""
     client_dir = client_dir or os.environ.get('MULTI_MQTT_DIR') or r'C:\test\github\multi_mqtt'
     if client_dir not in sys.path:
@@ -769,8 +1140,9 @@ def run_remote(host, key='', timeout=600.0, mb=6, client_dir='', dest=DEFAULT_DE
         "__src__ = %r\n"
         "__g__ = {'__name__': 'trae_chat_db_export_remote'}\n"
         "exec(compile(__src__, '<trae_chat_db_export_remote>', 'exec'), __g__)\n"
-        "__g__['run_export'](%r, %r, None, None, %r, %r, %r)\n"
-    ) % (src, dest, name or '', plain_dir or '', bool(keep_plain), bool(dry_run))
+        "__g__['run_export'](%r, %r, None, None, %r, %r, %r, %r)\n"
+    ) % (src, dest, name or '', plain_dir or '', bool(keep_plain), bool(dry_run),
+         bool(text_only))
     key_val = _eval_rpc_key(key if key else os.environ.get('TRAE_RPC_KEY', ''))
     kwargs = {'t': host, 'o': float(timeout), 'mb': int(mb)}
     if key_val is not None:
@@ -790,6 +1162,8 @@ def main():
     ap.add_argument('--appdata', default='', help='AppData/Roaming 覆盖')
     ap.add_argument('--db', default='', help='database.db 路径覆盖')
     ap.add_argument('--plain-dir', default='', help='明文副本所在目录（默认系统临时目录）')
+    ap.add_argument('--text', action='store_true',
+                    help='只导出人可读文本索引 + 离线 HTML 查看器（viewer/）')
     ap.add_argument('--keep-plain', action='store_true', help='导出后保留明文副本')
     ap.add_argument('--dry-run', action='store_true', help='只探测进程/key/磁盘，不解密')
     ap.add_argument('--host', default='', help='远端 MQTT topic；留空则本机')
@@ -802,10 +1176,10 @@ def main():
     if args.host:
         run_remote(args.host, args.key, args.timeout, args.mb, args.client_dir,
                    args.dest, args.name or None, args.plain_dir, args.keep_plain,
-                   args.dry_run)
+                   args.dry_run, args.text)
         return
     run_export(args.dest, args.name or None, args.appdata or None, args.db or None,
-               args.plain_dir, args.keep_plain, args.dry_run)
+               args.plain_dir, args.keep_plain, args.dry_run, args.text)
 
 
 if __name__ == '__main__':
